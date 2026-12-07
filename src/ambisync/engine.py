@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -9,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
+
+_log = logging.getLogger("ambisync.engine")
 
 from ambisync.capture import ScreenCapturer
 from ambisync.color_engine import ColorPipeline
@@ -96,9 +99,10 @@ class _DeviceSlot:
 
     def _run(self) -> None:
         try:
-            self._connect_fn()
-        except Exception:
-            pass
+            ok = self._connect_fn()
+            _log.info("HID slot %s initial connect=%s", self.name, ok)
+        except Exception as exc:
+            _log.warning("HID slot %s connect error: %r", self.name, exc)
         was_paused = False
         while True:
             with self._cond:
@@ -308,6 +312,7 @@ class AmbiSyncEngine:
     def _capture_loop(self) -> None:
         ema_fps = 0.0
         last_tick = time.perf_counter()
+        logged_first_frame = False
         try:
             while not self._stop_event.is_set():
                 self._apply_pending_capture_ops()
@@ -332,6 +337,9 @@ class AmbiSyncEngine:
                             pass
 
                 if frame is not None:
+                    if not logged_first_frame:
+                        logged_first_frame = True
+                        _log.info("First frame captured via %s: shape=%s mean=%.1f", self._backend_name, frame.shape, float(frame.mean()))
                     res = self._pipeline.process(frame, settings)
                     self._asus_slot.publish(res.asus_zones)
                     self._ronin_slot.publish(res.ronin_grid)

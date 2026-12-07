@@ -7,8 +7,11 @@ from ambisync.drivers.evofox_ronin import (
     RONIN_CMD_GET_MATRIX,
     RONIN_CMD_SET_COLORS,
     RONIN_CMD_SET_FUNC,
+    RONIN_CMD_START_COMM,
+    RONIN_CMD_STOP_COMM,
     RONIN_MODE_CUSTOM,
     RONIN_REPORT_ID,
+    RONIN_REQUIRES_COMMIT,
     RONIN_RGB_MAX,
     EvoFoxRoninDriver,
     build_evision_packet,
@@ -150,8 +153,13 @@ def test_ronin_driver_connect_delta_gate_and_restore():
     assert drv.connect() is True
     assert fake.func_block[1] == RONIN_MODE_CUSTOM
 
+    assert RONIN_REQUIRES_COMMIT is True
     grid = np.full((6, 14, 3), 200, dtype=np.uint8)
+    writes_before = len(fake.written)
     assert drv.send_grid(grid) is True
+    cmds_sent = [p[3] for p in fake.written[writes_before:]]
+    assert cmds_sent[0] == RONIN_CMD_START_COMM
+    assert cmds_sent[-1] == RONIN_CMD_STOP_COMM
     writes_after_first = len(fake.written)
     # Identical frame should be delta-gated (no extra HID writes)
     assert drv.send_grid(grid) is True

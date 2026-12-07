@@ -101,9 +101,10 @@ class AsusAuraDriver:
         return self.enter_direct()
 
     def enter_direct(self) -> bool:
-        """Initialize 4-zone + lightbar Direct Mode (`0x5D 0xBC 0x01`)."""
+        """Enable awake keyboard + lightbar power and enter 0x5D Direct Mode (`0x5D 0xBC 0x01`)."""
         if self._transport is None:
             return False
+        self._transport.write_report(_pad64((ASUS_AURA_ID, 0xBD, 0x01, 0xFF, 0x1F, 0xFF, 0xFF, 0xFF)))
         ok = self._transport.set_feature(_pad64((ASUS_AURA_ID, 0xBC, 0x01)))
         if ok:
             time.sleep(0.05)

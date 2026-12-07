@@ -30,8 +30,8 @@ RONIN_RGB_MAX = 247
 RONIN_CHUNK_SIZE = 56
 RONIN_COLOR_BYTES = 384  # 128 slots * 3 bytes RGB
 
-# Verified in Task 1 live hardware probe: 0x0B updates and reads back live without 0x02 flash commit.
-RONIN_REQUIRES_COMMIT = False
+# Live hardware test confirmed 0x0B requires START_COMM/STOP_COMM (0x01/0x02) to latch physical LEDs.
+RONIN_REQUIRES_COMMIT = True
 
 # Normalized (x, y) coordinates from 320f_5055_2 layout scaled to TKL width (max_x = 0.805 -> ~0.97).
 _RAW_USAGE_COORDS: dict[int, tuple[float, float]] = {
@@ -157,8 +157,8 @@ class EvoFoxRoninDriver:
     def __init__(
         self,
         opener: Callable[[], _RoninTransport | None] | None = None,
-        min_interval_s: float = 0.055,
-        delta_threshold: int = 3,
+        min_interval_s: float = 0.08,
+        delta_threshold: int = 6,
     ) -> None:
         self._opener = opener or (
             lambda: open_first_hid(RONIN_VID, RONIN_PID, RONIN_USAGE_PAGE, RONIN_USAGE)

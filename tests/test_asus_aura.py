@@ -76,6 +76,7 @@ def test_asus_driver_lifecycle_and_missing_device():
     fake = _FakeTransport()
     drv = AsusAuraDriver(opener=lambda: fake)
     assert drv.connect() is True
+    assert fake.writes[0][:3] == bytes([0x5D, 0xBD, 0x01])
     assert fake.features[0][:3] == bytes([0x5D, 0xBC, 0x01])
     assert drv.send_zones(np.full((8, 3), 120, dtype=np.uint8)) is True
     assert len(fake.features) == 2

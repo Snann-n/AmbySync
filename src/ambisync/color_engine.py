@@ -141,8 +141,9 @@ class ColorPipeline:
 
         raw_ronin = _sample_grid(content, rows=6, cols=14)
         kb_asus = _sample_grid(content, rows=1, cols=4)[0]
-        lb_start = max(0, int(content.shape[0] * 0.55))
-        lb_asus = _sample_grid(content[lb_start:, :], rows=1, cols=4)[0]
+        lb_start = min(max(0, content.shape[0] - 2), int(content.shape[0] * 0.35))
+        lb_end = max(lb_start + 1, int(content.shape[0] * 0.88))
+        lb_asus = _sample_grid(content[lb_start:lb_end, :], rows=1, cols=4)[0]
         raw_asus = np.concatenate([kb_asus, lb_asus], axis=0)
 
         graded_ronin = grade_colors(

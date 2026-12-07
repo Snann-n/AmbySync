@@ -56,6 +56,17 @@ def test_spatial_mapping_left_red_right_cyan():
     assert res.asus_zones[7, 2] > 180 and res.asus_zones[7, 0] < 50
 
 
+def test_lightbar_ignores_dark_subtitle_taskbar_strip():
+    frame = np.zeros((36, 64, 3), dtype=np.uint8)
+    # Bright red anime action in middle-lower region, dark taskbar/subtitles at very bottom
+    frame[12:28, :] = [240, 20, 20]
+    frame[30:36, :] = [15, 15, 15]
+    pipeline = ColorPipeline()
+    res = pipeline.process(frame, PRESETS["Anime"])
+    # All 4 lightbar zones (4..7) should stay vibrant red rather than dimming to taskbar grey
+    assert res.asus_zones[4:8, 0].min() > 150
+
+
 def test_grade_colors_boosts_vibrancy_and_respects_floor():
     muted = np.array([[100, 80, 80], [0, 0, 0]], dtype=np.uint8)
     boosted = grade_colors(muted, vibrancy=1.6, gamma=1.0, brightness=1.0, dark_floor=10)

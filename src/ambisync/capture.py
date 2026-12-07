@@ -4,14 +4,27 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import logging
 import re
 import time
 
 import dxcam
 import numpy as np
 
+_log = logging.getLogger("ambisync.capture")
+
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+try:
+    _user32.SetProcessDpiAwarenessContext.argtypes = [wintypes.HANDLE]
+    _user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+    _user32.SetProcessDpiAwarenessContext(wintypes.HANDLE(-4))
+except Exception:
+    try:
+        _user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 _user32.GetSystemMetrics.restype = ctypes.c_int
@@ -140,9 +153,11 @@ class ScreenCapturer:
         try:
             self._cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color="RGB")
             self.backend_name = "DXGI"
-        except Exception:
+            _log.info("Capture backend ready: DXGI (device=%s output=%s)", dev_idx, out_idx)
+        except Exception as exc:
             self._cam = None
             self.backend_name = "GDI"
+            _log.warning("DXGI create failed (%r); falling back to GDI StretchBlt", exc)
 
     def grab(self) -> np.ndarray | None:
         """Grab latest RGB frame, returning None when unchanged or desktop is unavailable."""
