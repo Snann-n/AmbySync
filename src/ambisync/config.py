@@ -1,0 +1,154 @@
+"""Presets, persistent user settings, and G-Helper Aura state inspection."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+POLLING_GHELPER_MODES = frozenset({20, 21, 22, 23, 25, 26, 27})
+DEFAULT_RESTORE_COLOR = (180, 220, 255)
+
+
+@dataclass(frozen=True, slots=True)
+class SyncSettings:
+    """User-tunable screen-to-keyboard colour synchronization parameters."""
+
+    preset: str = "Anime"
+    vibrancy: float = 1.45
+    gamma: float = 0.85
+    brightness: float = 1.0
+    smoothness: float = 0.28
+    scene_cut_alpha: float = 0.70
+    dark_floor: int = 8
+    black_bar_crop: bool = True
+    target_fps: int = 45
+    monitor_index: int = 0
+
+
+PRESETS: dict[str, SyncSettings] = {
+    "Anime": SyncSettings(
+        preset="Anime",
+        vibrancy=1.45,
+        gamma=0.85,
+        brightness=1.0,
+        smoothness=0.28,
+        scene_cut_alpha=0.70,
+        dark_floor=8,
+        black_bar_crop=True,
+        target_fps=45,
+    ),
+    "Cinema": SyncSettings(
+        preset="Cinema",
+        vibrancy=1.25,
+        gamma=0.90,
+        brightness=0.95,
+        smoothness=0.14,
+        scene_cut_alpha=0.45,
+        dark_floor=4,
+        black_bar_crop=True,
+        target_fps=45,
+    ),
+    "Gaming": SyncSettings(
+        preset="Gaming",
+        vibrancy=1.35,
+        gamma=0.88,
+        brightness=1.0,
+        smoothness=0.65,
+        scene_cut_alpha=0.88,
+        dark_floor=2,
+        black_bar_crop=False,
+        target_fps=60,
+    ),
+    "Chill": SyncSettings(
+        preset="Chill",
+        vibrancy=1.18,
+        gamma=0.95,
+        brightness=0.55,
+        smoothness=0.08,
+        scene_cut_alpha=0.25,
+        dark_floor=6,
+        black_bar_crop=True,
+        target_fps=30,
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class GHelperState:
+    """Snapshot of relevant ASUS Aura settings from G-Helper's config.json."""
+
+    aura_mode: int = 0
+    color1: tuple[int, int, int] = DEFAULT_RESTORE_COLOR
+    color2: tuple[int, int, int] = (0, 0, 0)
+    speed: int = 1
+    is_polling_conflict: bool = False
+
+
+def _appdata_dir() -> Path:
+    return Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+
+
+def default_ghelper_config_path() -> Path:
+    return _appdata_dir() / "GHelper" / "config.json"
+
+
+def default_settings_path() -> Path:
+    return _appdata_dir() / "AmbiSync" / "settings.json"
+
+
+def _unpack_argb(value: object, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Decode a .NET signed/unsigned 32-bit ARGB integer into (R, G, B)."""
+    if not isinstance(value, int):
+        return fallback
+    u32 = value & 0xFFFFFFFF
+    return ((u32 >> 16) & 0xFF, (u32 >> 8) & 0xFF, u32 & 0xFF)
+
+
+def read_ghelper_state(config_path: Path | None = None) -> GHelperState:
+    """Inspect G-Helper config.json for Aura restore data and polling-mode conflicts."""
+    path = config_path or default_ghelper_config_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return GHelperState()
+    except (OSError, json.JSONDecodeError):
+        return GHelperState()
+
+    mode = raw.get("aura_mode", 0)
+    mode_int = mode if isinstance(mode, int) else 0
+    speed = raw.get("aura_speed", 1)
+    speed_int = speed if isinstance(speed, int) else 1
+    return GHelperState(
+        aura_mode=mode_int,
+        color1=_unpack_argb(raw.get("aura_color"), DEFAULT_RESTORE_COLOR),
+        color2=_unpack_argb(raw.get("aura_color2"), (0, 0, 0)),
+        speed=max(0, min(2, speed_int)),
+        is_polling_conflict=mode_int in POLLING_GHELPER_MODES,
+    )
+
+
+def load_user_settings(path: Path | None = None) -> SyncSettings:
+    """Load persisted AmbiSync user settings, falling back to the Anime preset."""
+    target = path or default_settings_path()
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return PRESETS["Anime"]
+    except (OSError, json.JSONDecodeError):
+        return PRESETS["Anime"]
+
+    valid_keys = {f.name for f in fields(SyncSettings)}
+    base = asdict(PRESETS["Anime"])
+    for k, v in raw.items():
+        if k in valid_keys:
+            base[k] = v
+    return SyncSettings(**base)
+
+
+def save_user_settings(settings: SyncSettings, path: Path | None = None) -> None:
+    """Persist AmbiSync settings atomically to disk."""
+    target = path or default_settings_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
