@@ -24,7 +24,7 @@ class _Capturer(Protocol):
 
 
 class _DeviceSlot:
-    """Single-slot non-blocking HID writer thread with periodic reconnect and restore."""
+    """Single-slot non-blocking HID writer thread owning connect/send/restore lifecycle."""
 
     def __init__(
         self,
@@ -43,6 +43,7 @@ class _DeviceSlot:
         self._latest: np.ndarray | None = None
         self._paused = False
         self._stopping = False
+        self._pause_done = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_retry_ts = 0.0
 
@@ -50,6 +51,8 @@ class _DeviceSlot:
         if self._thread is not None:
             return
         self._stopping = False
+        self._paused = False
+        self._pause_done.clear()
         self._thread = threading.Thread(target=self._run, name=f"ambisync-{self.name}", daemon=True)
         self._thread.start()
 
@@ -65,7 +68,11 @@ class _DeviceSlot:
             self._paused = paused
             if paused:
                 self._latest = None
+                self._pause_done.clear()
             self._cond.notify()
+
+    def wait_paused(self, timeout: float = 2.0) -> None:
+        self._pause_done.wait(timeout=timeout)
 
     def stop(self) -> None:
         with self._cond:
@@ -76,36 +83,64 @@ class _DeviceSlot:
             self._thread.join(timeout=2.0)
             self._thread = None
 
+    def _try_reconnect_due(self) -> None:
+        if self._is_connected_fn():
+            return
+        now = time.monotonic()
+        if (now - self._last_retry_ts) >= 2.0:
+            self._last_retry_ts = now
+            try:
+                self._connect_fn()
+            except Exception:
+                pass
+
     def _run(self) -> None:
+        try:
+            self._connect_fn()
+        except Exception:
+            pass
         was_paused = False
         while True:
             with self._cond:
-                while not self._stopping and (self._paused or self._latest is None):
-                    if self._paused and not was_paused:
-                        was_paused = True
+                while not self._stopping:
+                    if self._paused:
+                        if not was_paused:
+                            was_paused = True
+                            self._cond.release()
+                            try:
+                                self._restore_fn()
+                            except Exception:
+                                pass
+                            finally:
+                                self._pause_done.set()
+                                self._cond.acquire()
+                            continue
+                        self._cond.wait(timeout=0.1)
+                        continue
+
+                    if was_paused:
+                        was_paused = False
                         self._cond.release()
                         try:
-                            self._restore_fn()
+                            self._connect_fn()
+                        except Exception:
+                            pass
                         finally:
                             self._cond.acquire()
                         continue
-                    self._cond.wait(timeout=0.1)
+
+                    if self._latest is not None:
+                        break
+                    self._cond.wait(timeout=0.2)
+                    if not self._stopping and not self._paused and not self._is_connected_fn():
+                        break
 
                 if self._stopping:
                     break
-                if was_paused and not self._paused:
-                    was_paused = False
                 frame = self._latest
                 self._latest = None
 
-            if not self._is_connected_fn():
-                now = time.monotonic()
-                if (now - self._last_retry_ts) >= 2.0:
-                    self._last_retry_ts = now
-                    try:
-                        self._connect_fn()
-                    except Exception:
-                        pass
+            self._try_reconnect_due()
             if self._is_connected_fn() and frame is not None:
                 try:
                     self._send_fn(frame)
@@ -153,6 +188,8 @@ class AmbiSyncEngine:
         self._pipeline = ColorPipeline()
 
         self._capturer: _Capturer | None = None
+        self._pending_monitor: int | None = None
+        self._pending_reset = False
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._capture_thread: threading.Thread | None = None
@@ -174,6 +211,7 @@ class AmbiSyncEngine:
 
         self._fps = 0.0
         self._sustained_black = False
+        self._backend_name = "stopped"
         self._preview_grid: np.ndarray | None = None
         self._preview_asus: np.ndarray | None = None
 
@@ -186,20 +224,9 @@ class AmbiSyncEngine:
             return
         self._stop_event.clear()
         self._pause_event.clear()
-        self._pipeline.reset()
-
-        try:
-            self._asus.connect()
-        except Exception:
-            pass
-        try:
-            self._ronin.connect()
-        except Exception:
-            pass
-
         with self._lock:
-            mon = self._settings.monitor_index
-        self._capturer = self._capturer_factory(mon)
+            self._pending_monitor = self._settings.monitor_index
+            self._pending_reset = True
 
         self._asus_slot.start()
         self._ronin_slot.start()
@@ -212,34 +239,25 @@ class AmbiSyncEngine:
         self._pause_event.set()
         self._asus_slot.set_paused(True)
         self._ronin_slot.set_paused(True)
-        # Allow writer threads to exit wait and run restore promptly
-        time.sleep(0.05)
+        self._asus_slot.wait_paused(timeout=2.0)
+        self._ronin_slot.wait_paused(timeout=2.0)
 
     def resume(self) -> None:
         if not self._pause_event.is_set():
             return
-        self._pipeline.reset()
-        try:
-            self._asus.connect()
-        except Exception:
-            pass
-        try:
-            self._ronin.connect()
-        except Exception:
-            pass
+        with self._lock:
+            self._pending_reset = True
+            self._sustained_black = False
         self._asus_slot.set_paused(False)
         self._ronin_slot.set_paused(False)
         self._pause_event.clear()
 
     def update_settings(self, settings: SyncSettings) -> None:
-        reinit_mon = False
         with self._lock:
             if settings.monitor_index != self._settings.monitor_index:
-                reinit_mon = True
+                self._pending_monitor = settings.monitor_index
+                self._pending_reset = True
             self._settings = settings
-        if reinit_mon and self._capturer is not None:
-            self._capturer.close()
-            self._capturer = self._capturer_factory(settings.monitor_index)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -248,12 +266,8 @@ class AmbiSyncEngine:
             self._capture_thread = None
         self._asus_slot.stop()
         self._ronin_slot.stop()
-        if self._capturer is not None:
-            try:
-                self._capturer.close()
-            except Exception:
-                pass
-            self._capturer = None
+        with self._lock:
+            self._backend_name = "stopped"
 
     def get_telemetry(self) -> EngineTelemetry:
         with self._lock:
@@ -261,7 +275,7 @@ class AmbiSyncEngine:
             asus_z = None if self._preview_asus is None else self._preview_asus.copy()
             fps = self._fps
             black = self._sustained_black
-        backend = getattr(self._capturer, "backend_name", "unknown") if self._capturer else "stopped"
+            backend = self._backend_name
         return EngineTelemetry(
             fps=fps,
             paused=self.is_paused,
@@ -274,43 +288,70 @@ class AmbiSyncEngine:
             last_asus_zones=asus_z,
         )
 
+    def _apply_pending_capture_ops(self) -> None:
+        with self._lock:
+            mon = self._pending_monitor
+            self._pending_monitor = None
+            reset = self._pending_reset
+            self._pending_reset = False
+
+        if mon is not None:
+            if self._capturer is not None:
+                try:
+                    self._capturer.close()
+                except Exception:
+                    pass
+            self._capturer = self._capturer_factory(mon)
+        if reset:
+            self._pipeline.reset()
+
     def _capture_loop(self) -> None:
         ema_fps = 0.0
         last_tick = time.perf_counter()
-        while not self._stop_event.is_set():
-            with self._lock:
-                settings = self._settings
-            interval = 1.0 / max(5, min(90, settings.target_fps))
+        try:
+            while not self._stop_event.is_set():
+                self._apply_pending_capture_ops()
+                with self._lock:
+                    settings = self._settings
+                    self._backend_name = getattr(self._capturer, "backend_name", "DXGI") if self._capturer else "init"
+                interval = 1.0 / max(5, min(90, settings.target_fps))
 
-            if self._pause_event.is_set():
-                time.sleep(0.05)
-                last_tick = time.perf_counter()
-                continue
+                if self._pause_event.is_set():
+                    time.sleep(0.05)
+                    last_tick = time.perf_counter()
+                    continue
 
-            frame = None
+                frame = None
+                if self._capturer is not None:
+                    try:
+                        frame = self._capturer.grab()
+                    except Exception:
+                        try:
+                            self._capturer.reinit()
+                        except Exception:
+                            pass
+
+                if frame is not None:
+                    res = self._pipeline.process(frame, settings)
+                    self._asus_slot.publish(res.asus_zones)
+                    self._ronin_slot.publish(res.ronin_grid)
+
+                    now = time.perf_counter()
+                    dt = max(1e-4, now - last_tick)
+                    last_tick = now
+                    inst = 1.0 / dt
+                    ema_fps = inst if ema_fps == 0.0 else (0.85 * ema_fps + 0.15 * inst)
+                    with self._lock:
+                        self._fps = round(ema_fps, 1)
+                        self._sustained_black = res.is_sustained_black
+                        self._preview_grid = res.ronin_grid
+                        self._preview_asus = res.asus_zones
+
+                time.sleep(interval * 0.8)
+        finally:
             if self._capturer is not None:
                 try:
-                    frame = self._capturer.grab()
+                    self._capturer.close()
                 except Exception:
-                    try:
-                        self._capturer.reinit()
-                    except Exception:
-                        pass
-
-            if frame is not None:
-                res = self._pipeline.process(frame, settings)
-                self._asus_slot.publish(res.asus_zones)
-                self._ronin_slot.publish(res.ronin_grid)
-
-                now = time.perf_counter()
-                dt = max(1e-4, now - last_tick)
-                last_tick = now
-                inst = 1.0 / dt
-                ema_fps = inst if ema_fps == 0.0 else (0.85 * ema_fps + 0.15 * inst)
-                with self._lock:
-                    self._fps = round(ema_fps, 1)
-                    self._sustained_black = res.is_sustained_black
-                    self._preview_grid = res.ronin_grid
-                    self._preview_asus = res.asus_zones
-
-            time.sleep(interval * 0.8)
+                    pass
+                self._capturer = None

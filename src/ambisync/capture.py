@@ -13,6 +13,36 @@ import numpy as np
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
+_user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+_user32.GetSystemMetrics.restype = ctypes.c_int
+_user32.GetDC.argtypes = [wintypes.HWND]
+_user32.GetDC.restype = wintypes.HDC
+_user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+_user32.ReleaseDC.restype = ctypes.c_int
+
+_gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+_gdi32.CreateCompatibleDC.restype = wintypes.HDC
+_gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+_gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+_gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+_gdi32.SelectObject.restype = wintypes.HGDIOBJ
+_gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+_gdi32.DeleteObject.restype = wintypes.BOOL
+_gdi32.DeleteDC.argtypes = [wintypes.HDC]
+_gdi32.DeleteDC.restype = wintypes.BOOL
+_gdi32.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+_gdi32.SetStretchBltMode.restype = ctypes.c_int
+_gdi32.StretchBlt.argtypes = [
+    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+]
+_gdi32.StretchBlt.restype = wintypes.BOOL
+_gdi32.GetDIBits.argtypes = [
+    wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+]
+_gdi32.GetDIBits.restype = ctypes.c_int
+
 
 class _BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
@@ -23,18 +53,26 @@ class _BITMAPINFOHEADER(ctypes.Structure):
     ]
 
 
-def list_monitors() -> list[str]:
-    """Return human-readable display labels detected by DXGI."""
+def list_monitor_targets() -> list[tuple[str, int, int]]:
+    """Return `(label, device_idx, output_idx)` tuples detected by DXGI."""
     try:
         raw = dxcam.output_info()
     except Exception:
-        return ["Primary Monitor"]
-    labels: list[str] = []
+        return [("Primary Monitor", 0, 0)]
+    targets: list[tuple[str, int, int]] = []
     for line in str(raw).splitlines():
         m = re.search(r"Device\[(\d+)\]\s+Output\[(\d+)\]:\s+Res:\((\d+,\s*\d+)\)", line)
         if m:
-            labels.append(f"Display {len(labels) + 1} ({m.group(3).replace(' ', '')})")
-    return labels or ["Primary Monitor"]
+            dev_idx = int(m.group(1))
+            out_idx = int(m.group(2))
+            res = m.group(3).replace(" ", "")
+            targets.append((f"Display {len(targets) + 1} ({res})", dev_idx, out_idx))
+    return targets or [("Primary Monitor", 0, 0)]
+
+
+def list_monitors() -> list[str]:
+    """Return human-readable display labels detected by DXGI."""
+    return [label for label, _, _ in list_monitor_targets()]
 
 
 def _gdi_grab_rgb(out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
@@ -46,10 +84,17 @@ def _gdi_grab_rgb(out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
     hdc_scr = _user32.GetDC(0)
     if not hdc_scr:
         return None
-    hdc_mem = _gdi32.CreateCompatibleDC(hdc_scr)
-    hbmp = _gdi32.CreateCompatibleBitmap(hdc_scr, out_w, out_h)
-    old = _gdi32.SelectObject(hdc_mem, hbmp)
+    hdc_mem = None
+    hbmp = None
+    old = None
     try:
+        hdc_mem = _gdi32.CreateCompatibleDC(hdc_scr)
+        if not hdc_mem:
+            return None
+        hbmp = _gdi32.CreateCompatibleBitmap(hdc_scr, out_w, out_h)
+        if not hbmp:
+            return None
+        old = _gdi32.SelectObject(hdc_mem, hbmp)
         _gdi32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR
         ok = _gdi32.StretchBlt(hdc_mem, 0, 0, out_w, out_h, hdc_scr, 0, 0, w_scr, h_scr, 0x00CC0020)
         if not ok:
@@ -61,14 +106,17 @@ def _gdi_grab_rgb(out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
         bmi.biPlanes = 1
         bmi.biBitCount = 24
         buf = (ctypes.c_ubyte * (out_w * out_h * 3))()
-        if _gdi32.GetDIBits(hdc_mem, hbmp, 0, out_h, buf, ctypes.byref(bmi), 0) == 0:
+        if _gdi32.GetDIBits(hdc_mem, hbmp, 0, h_out := out_h, buf, ctypes.byref(bmi), 0) == 0:
             return None
-        arr = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3))
+        arr = np.frombuffer(buf, dtype=np.uint8).reshape((h_out, out_w, 3))
         return arr[:, :, ::-1].copy()
     finally:
-        _gdi32.SelectObject(hdc_mem, old)
-        _gdi32.DeleteObject(hbmp)
-        _gdi32.DeleteDC(hdc_mem)
+        if hdc_mem and old:
+            _gdi32.SelectObject(hdc_mem, old)
+        if hbmp:
+            _gdi32.DeleteObject(hbmp)
+        if hdc_mem:
+            _gdi32.DeleteDC(hdc_mem)
         _user32.ReleaseDC(0, hdc_scr)
 
 
@@ -86,8 +134,11 @@ class ScreenCapturer:
         """Recreate the DXGI camera, falling back to GDI StretchBlt on access/desktop errors."""
         self.close()
         self._last_dxgi_attempt = time.monotonic()
+        targets = list_monitor_targets()
+        idx = min(max(0, self.monitor_index), len(targets) - 1)
+        _, dev_idx, out_idx = targets[idx]
         try:
-            self._cam = dxcam.create(output_idx=self.monitor_index, output_color="RGB")
+            self._cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color="RGB")
             self.backend_name = "DXGI"
         except Exception:
             self._cam = None
@@ -97,13 +148,11 @@ class ScreenCapturer:
         """Grab latest RGB frame, returning None when unchanged or desktop is unavailable."""
         if self._cam is not None:
             try:
-                frame = self._cam.grab()
-                return frame
+                return self._cam.grab()
             except Exception:
                 self.reinit()
                 return None
 
-        # Periodically retry DXGI if we fell back during UAC/lock/display transition.
         if (time.monotonic() - self._last_dxgi_attempt) > 4.0:
             self.reinit()
             if self._cam is not None:

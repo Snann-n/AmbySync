@@ -119,13 +119,13 @@ def build_ronin_slot_coords(keymap_bytes: bytes, light_matrix: bytes) -> list[tu
             )
         if usage is not None and usage in _RAW_USAGE_COORDS:
             rx, ry = _RAW_USAGE_COORDS[usage]
-            x = min(0.98, max(0.02, rx / 0.82))
-            y = min(0.96, max(0.04, ry))
+            x = min(1.0, max(0.0, (rx - 0.026) / (0.805 - 0.026)))
+            y = min(1.0, max(0.0, (ry - 0.077) / (0.885 - 0.077)))
         else:
             col = slot // 8
             row = min(5, slot % 8)
-            x = min(0.98, max(0.02, col / 14.0))
-            y = min(0.96, max(0.04, row / 5.0))
+            x = min(1.0, max(0.0, col / 14.0))
+            y = min(1.0, max(0.0, row / 5.0))
         coords_by_cidx[cidx] = (x, y)
 
     return [(cidx, xy[0], xy[1]) for cidx, xy in sorted(coords_by_cidx.items())]
@@ -187,6 +187,8 @@ class EvoFoxRoninDriver:
             if resp is None:
                 return None
             if len(resp) >= 8 and resp[0] == RONIN_REPORT_ID and resp[3] == (cmd & 0xFF):
+                if resp[7] != 0:
+                    return None
                 return resp
         return None
 
@@ -218,17 +220,23 @@ class EvoFoxRoninDriver:
         if self._transport is None:
             return False
 
-        func_resp = self._query(RONIN_CMD_GET_FUNC, offset=0, length=56)
-        orig_colors = self._read_chunked(RONIN_CMD_GET_COLORS, RONIN_COLOR_BYTES)
-        matrix = self._read_chunked(RONIN_CMD_GET_MATRIX, 128)
-        keymap = self._read_chunked(RONIN_CMD_GET_KEYMAP, 384)
-        if not func_resp or orig_colors is None or matrix is None or keymap is None:
-            self._close_only()
-            return False
+        if self._orig_func is None:
+            func_resp = self._query(RONIN_CMD_GET_FUNC, offset=0, length=56)
+            orig_colors = self._read_chunked(RONIN_CMD_GET_COLORS, RONIN_COLOR_BYTES)
+            if not func_resp or orig_colors is None:
+                self._close_only()
+                return False
+            self._orig_func = bytes(func_resp[8:64])
+            self._orig_colors = orig_colors
 
-        self._orig_func = bytes(func_resp[8:64])
-        self._orig_colors = orig_colors
-        self._slot_coords = build_ronin_slot_coords(keymap, matrix)
+        if not self._slot_coords:
+            matrix = self._read_chunked(RONIN_CMD_GET_MATRIX, 128)
+            keymap = self._read_chunked(RONIN_CMD_GET_KEYMAP, 384)
+            if matrix is None or keymap is None:
+                self._close_only()
+                return False
+            self._slot_coords = build_ronin_slot_coords(keymap, matrix)
+
         self._last_sent = None
 
         blk = bytearray(self._orig_func)
@@ -270,6 +278,8 @@ class EvoFoxRoninDriver:
     def restore_and_close(self) -> None:
         """Restore snapshotted per-key colors and lighting mode, then close handle."""
         if self._transport is None:
+            self._orig_func = None
+            self._orig_colors = None
             return
         try:
             if self._orig_colors is not None:
@@ -279,6 +289,8 @@ class EvoFoxRoninDriver:
                 self._query(RONIN_CMD_SET_FUNC, offset=0, data=self._orig_func)
                 self._query(RONIN_CMD_STOP_COMM)
         finally:
+            self._orig_func = None
+            self._orig_colors = None
             self._close_only()
 
     def _close_only(self) -> None:

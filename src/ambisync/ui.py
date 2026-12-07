@@ -58,7 +58,7 @@ class AmbiSyncApp:
 
         self.root = ctk.CTk()
         self.root.title("AmbiSync — Anime & Cinema RGB")
-        self.root.geometry("450x620")
+        self.root.geometry("450x680")
         self.root.resizable(False, False)
         self.root.configure(fg_color=_BG)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
@@ -66,32 +66,41 @@ class AmbiSyncApp:
         self._ronin_cells: list[list[int]] = []
         self._asus_cells: list[int] = []
         self._sliders_updating = False
+        self._quit_requested = False
+        self._last_fit_h = 0
         self._build_ui()
+        self._fit_window_height()
 
         atexit.register(self._safe_shutdown)
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                signal.signal(sig, lambda *_: self.quit_app())
-            except (ValueError, OSError):
-                pass
+        for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    signal.signal(sig, self._on_signal)
+                except (ValueError, OSError):
+                    pass
 
     def _build_ui(self) -> None:
-        pad = {"padx": 14}
+        pad = {"padx": 12}
         # Header
         hdr = ctk.CTkFrame(self.root, fg_color="transparent")
-        hdr.pack(fill="x", padx=14, pady=(14, 8))
-        ctk.CTkLabel(hdr, text="AMBISYNC", font=("Segoe UI", 18, "bold"), text_color=_TEXT).pack(side="left")
-        self.fps_lbl = ctk.CTkLabel(hdr, text="0.0 FPS · DXGI", font=("Consolas", 12), text_color=_CYAN)
+        hdr.pack(fill="x", padx=12, pady=(10, 6))
+        ctk.CTkLabel(hdr, text="AMBISYNC", font=("Segoe UI", 17, "bold"), height=22, text_color=_TEXT).pack(side="left")
+        self.fps_lbl = ctk.CTkLabel(hdr, text="0.0 FPS · DXGI", font=("Consolas", 12), height=20, text_color=_CYAN)
         self.fps_lbl.pack(side="right")
 
         # Device badges card
         dev_card = ctk.CTkFrame(self.root, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
-        dev_card.pack(fill="x", **pad, pady=(0, 10))
+        dev_card.pack(fill="x", **pad, pady=(0, 8))
         row_dev = ctk.CTkFrame(dev_card, fg_color="transparent")
-        row_dev.pack(fill="x", padx=12, pady=10)
-        self.asus_badge = ctk.CTkLabel(row_dev, text="● ROG Strix (8 zones)", font=("Segoe UI", 12, "bold"), text_color=_MUTED)
+        row_dev.pack(fill="x", padx=12, pady=8)
+        self.asus_badge = ctk.CTkLabel(
+            row_dev, text="● ROG Strix (8 zones)", font=("Segoe UI", 12, "bold"), height=18, text_color=_MUTED
+        )
         self.asus_badge.pack(side="left")
-        self.ronin_badge = ctk.CTkLabel(row_dev, text="● EvoFox Ronin (Per-Key)", font=("Segoe UI", 12, "bold"), text_color=_MUTED)
+        self.ronin_badge = ctk.CTkLabel(
+            row_dev, text="● EvoFox Ronin (Per-Key)", font=("Segoe UI", 12, "bold"), height=18, text_color=_MUTED
+        )
         self.ronin_badge.pack(side="right")
 
         self.notice_lbl = ctk.CTkLabel(
@@ -101,24 +110,25 @@ class AmbiSyncApp:
             text_color=_AMBER,
             wraplength=400,
             justify="left",
+            height=18,
         )
 
         # Live 2D Preview Card
         prev_card = ctk.CTkFrame(self.root, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
-        prev_card.pack(fill="x", **pad, pady=(0, 10))
-        ctk.CTkLabel(prev_card, text="LIVE SPATIAL PREVIEW", font=("Segoe UI", 10, "bold"), text_color=_MUTED).pack(
-            anchor="w", padx=12, pady=(8, 4)
-        )
+        prev_card.pack(fill="x", **pad, pady=(0, 8))
+        ctk.CTkLabel(
+            prev_card, text="LIVE SPATIAL PREVIEW", font=("Segoe UI", 10, "bold"), height=16, text_color=_MUTED
+        ).pack(anchor="w", padx=12, pady=(6, 3))
         self.preview_canvas = tk.Canvas(prev_card, width=404, height=112, bg="#080a0f", highlightthickness=0)
-        self.preview_canvas.pack(padx=10, pady=(0, 10))
+        self.preview_canvas.pack(padx=10, pady=(0, 8))
         self._init_preview_cells()
 
         # Presets Card
         pre_card = ctk.CTkFrame(self.root, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
-        pre_card.pack(fill="x", **pad, pady=(0, 10))
-        ctk.CTkLabel(pre_card, text="PROFILE PRESET", font=("Segoe UI", 10, "bold"), text_color=_MUTED).pack(
-            anchor="w", padx=12, pady=(8, 4)
-        )
+        pre_card.pack(fill="x", **pad, pady=(0, 8))
+        ctk.CTkLabel(
+            pre_card, text="PROFILE PRESET", font=("Segoe UI", 10, "bold"), height=16, text_color=_MUTED
+        ).pack(anchor="w", padx=12, pady=(6, 3))
         self.preset_seg = ctk.CTkSegmentedButton(
             pre_card,
             values=list(PRESETS.keys()),
@@ -127,11 +137,11 @@ class AmbiSyncApp:
             selected_hover_color="#0e7490",
         )
         self.preset_seg.set(self.settings.preset if self.settings.preset in PRESETS else "Anime")
-        self.preset_seg.pack(fill="x", padx=12, pady=(0, 10))
+        self.preset_seg.pack(fill="x", padx=12, pady=(0, 8))
 
         # Sliders Card
         sl_card = ctk.CTkFrame(self.root, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
-        sl_card.pack(fill="x", **pad, pady=(0, 10))
+        sl_card.pack(fill="x", **pad, pady=(0, 8))
 
         self.brightness_val, self.brightness_sl = self._add_slider(sl_card, "Brightness", 0.2, 1.0, self._on_slider_change)
         self.vibrancy_val, self.vibrancy_sl = self._add_slider(sl_card, "Anime Vibrancy", 0.8, 2.0, self._on_slider_change)
@@ -139,7 +149,7 @@ class AmbiSyncApp:
         self.floor_val, self.floor_sl = self._add_slider(sl_card, "Dark Ambient Floor", 0, 28, self._on_slider_change, steps=28)
 
         opts = ctk.CTkFrame(sl_card, fg_color="transparent")
-        opts.pack(fill="x", padx=12, pady=(4, 10))
+        opts.pack(fill="x", padx=12, pady=(4, 8))
         self.crop_var = ctk.BooleanVar(value=self.settings.black_bar_crop)
         self.crop_sw = ctk.CTkSwitch(
             opts,
@@ -165,19 +175,28 @@ class AmbiSyncApp:
 
         # Footer controls
         ftr = ctk.CTkFrame(self.root, fg_color="transparent")
-        ftr.pack(fill="x", padx=14, pady=(2, 12))
+        ftr.pack(fill="x", padx=12, pady=(2, 10))
         self.pause_btn = ctk.CTkButton(
-            ftr, text="Pause & Restore", command=self.toggle_pause, fg_color="#0891b2", hover_color="#0e7490", height=38
+            ftr, text="Pause & Restore", command=self.toggle_pause, fg_color="#0891b2", hover_color="#0e7490", height=36
         )
         self.pause_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
         ctk.CTkButton(
-            ftr, text="Hide to Tray", command=self.hide_to_tray, fg_color="#1f2533", hover_color="#2d3548", height=38, width=110
+            ftr, text="Hide to Tray", command=self.hide_to_tray, fg_color="#1f2533", hover_color="#2d3548", height=36, width=110
         ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            ftr, text="Quit", command=self.quit_app, fg_color="#7f1d1d", hover_color="#991b1b", height=38, width=76
+            ftr, text="Quit", command=self.quit_app, fg_color="#7f1d1d", hover_color="#991b1b", height=36, width=76
         ).pack(side="right")
 
         self._sync_widgets_from_settings()
+
+    def _fit_window_height(self) -> None:
+        """Size logical window height to fit all widgets cleanly regardless of DPI scaling."""
+        self.root.update_idletasks()
+        scale = float(self.root._get_window_scaling()) if hasattr(self.root, "_get_window_scaling") else 1.0
+        req_logical = int((self.root.winfo_reqheight() / max(0.5, scale)) + 8)
+        if req_logical != self._last_fit_h:
+            self._last_fit_h = req_logical
+            self.root.geometry(f"450x{max(580, req_logical)}")
 
     def _add_slider(
         self,
@@ -189,9 +208,9 @@ class AmbiSyncApp:
         steps: int | None = None,
     ) -> tuple[ctk.CTkLabel, ctk.CTkSlider]:
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=12, pady=(6, 0))
-        ctk.CTkLabel(row, text=label, font=("Segoe UI", 12), text_color=_TEXT).pack(side="left")
-        val_lbl = ctk.CTkLabel(row, text="", font=("Consolas", 11), text_color=_CYAN)
+        row.pack(fill="x", padx=12, pady=(4, 0))
+        ctk.CTkLabel(row, text=label, font=("Segoe UI", 12), height=18, text_color=_TEXT).pack(side="left")
+        val_lbl = ctk.CTkLabel(row, text="", font=("Consolas", 11), height=18, text_color=_CYAN)
         val_lbl.pack(side="right")
         sl = ctk.CTkSlider(
             parent,
@@ -202,7 +221,7 @@ class AmbiSyncApp:
             progress_color=_CYAN,
             button_color=_TEXT,
         )
-        sl.pack(fill="x", padx=12, pady=(2, 4))
+        sl.pack(fill="x", padx=12, pady=(1, 3))
         return val_lbl, sl
 
     def _init_preview_cells(self) -> None:
@@ -323,7 +342,14 @@ class AmbiSyncApp:
         self.root.lift()
         self.root.focus_force()
 
+    def _on_signal(self, *_args) -> None:
+        self._quit_requested = True
+        self._safe_shutdown()
+
     def _refresh_ui_loop(self) -> None:
+        if self._quit_requested:
+            self.quit_app()
+            return
         if self._closing:
             return
         tel = self.engine.get_telemetry()
@@ -349,8 +375,10 @@ class AmbiSyncApp:
             self.notice_lbl.configure(text=" ".join(notices))
             if not self.notice_lbl.winfo_ismapped():
                 self.notice_lbl.pack(fill="x", padx=12, pady=(0, 8))
+                self._fit_window_height()
         elif self.notice_lbl.winfo_ismapped():
             self.notice_lbl.pack_forget()
+            self._fit_window_height()
 
         if self.root.state() != "withdrawn":
             if tel.last_preview_grid is not None:

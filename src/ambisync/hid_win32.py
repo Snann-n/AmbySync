@@ -123,6 +123,7 @@ _hid.HidD_GetPreparsedData.restype = wintypes.BOOLEAN
 _hid.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
 _hid.HidD_FreePreparsedData.restype = wintypes.BOOLEAN
 _hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(_HIDP_CAPS)]
+_hid.HidP_GetCaps.restype = wintypes.LONG
 _hid.HidD_SetFeature.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
 _hid.HidD_SetFeature.restype = wintypes.BOOLEAN
 
@@ -190,8 +191,10 @@ def enumerate_hid_devices(
                 if not _hid.HidD_GetPreparsedData(h, ctypes.byref(pp)):
                     continue
                 caps = _HIDP_CAPS()
-                _hid.HidP_GetCaps(pp, ctypes.byref(caps))
+                status = _hid.HidP_GetCaps(pp, ctypes.byref(caps))
                 _hid.HidD_FreePreparsedData(pp)
+                if status < 0:
+                    continue
                 if usage_page is not None and caps.UsagePage != usage_page:
                     continue
                 if usage is not None and caps.Usage != usage:
@@ -268,6 +271,7 @@ class HidHandle:
                 wait = _kernel32.WaitForSingleObject(ev, timeout_ms)
                 if wait != _WAIT_OBJECT_0:
                     _kernel32.CancelIoEx(self._handle, ctypes.byref(ov))
+                    _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(written), True)
                     return False
                 if not _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(written), False):
                     return False
@@ -293,6 +297,7 @@ class HidHandle:
                 wait = _kernel32.WaitForSingleObject(ev, timeout_ms)
                 if wait != _WAIT_OBJECT_0:
                     _kernel32.CancelIoEx(self._handle, ctypes.byref(ov))
+                    _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_len), True)
                     return None
                 if not _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_len), False):
                     return None

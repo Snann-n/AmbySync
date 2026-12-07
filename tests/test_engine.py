@@ -138,3 +138,50 @@ def test_engine_pause_and_resume_restores_and_reconnects():
     engine.stop()
     assert len(asus.restored_states) == 2
     assert ronin.restore_count == 2
+
+
+def test_engine_monitor_switch_and_partial_disconnect_reconnect():
+    created_monitors = []
+    frame_a = np.full((36, 64, 3), [50, 180, 220], dtype=np.uint8)
+
+    class _CountingCap(_FakeCapturer):
+        def __init__(self, idx):
+            super().__init__([frame_a])
+            created_monitors.append(idx)
+
+    class _DropOnceRonin(_FakeRonin):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def send_grid(self, grid_6x14: np.ndarray) -> bool:
+            self.calls += 1
+            if self.calls == 1:
+                self.connected = False
+                return False
+            return super().send_grid(grid_6x14)
+
+    asus = _FakeAsus()
+    ronin = _DropOnceRonin()
+    engine = AmbiSyncEngine(
+        settings=PRESETS["Anime"],
+        capturer_factory=_CountingCap,
+        asus_driver=asus,
+        ronin_driver=ronin,
+        ghelper_state=GHelperState(aura_mode=24),
+    )
+    engine.start()
+    time.sleep(0.15)
+    # Switch monitor while running; capturer must recreate on capture thread
+    engine.update_settings(replace(PRESETS["Anime"], monitor_index=1))
+    time.sleep(0.15)
+    assert created_monitors == [0, 1]
+    assert len(asus.frames) >= 2  # ASUS kept syncing even when Ronin dropped once
+
+    # Rapid pause/resume must not throw or leave devices disconnected
+    for _ in range(3):
+        engine.pause()
+        engine.resume()
+    time.sleep(0.1)
+    assert asus.is_connected is True
+    engine.stop()

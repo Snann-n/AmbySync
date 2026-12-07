@@ -66,6 +66,24 @@ def test_build_ronin_slot_coords_uses_keymap_and_skips_ff():
     assert cidxs[100][0] > 0.85
 
 
+def test_build_ronin_slot_coords_spans_all_six_rows():
+    # Esc (41, ry=0.077 -> row 0) and Space (44, ry=0.885 -> row 5)
+    keymap = bytearray(384)
+    keymap[0:3] = bytes((32, 0, 41))
+    keymap[30:33] = bytes((32, 0, 44))
+    matrix = bytearray([0xFF] * 128)
+    matrix[0] = 0
+    matrix[10] = 1
+
+    coords = build_ronin_slot_coords(bytes(keymap), bytes(matrix))
+    grid = np.zeros((6, 14, 3), dtype=np.uint8)
+    grid[0, :] = [111, 0, 0]
+    grid[5, :] = [0, 0, 222]
+    buf = sample_grid_to_ronin_bytes(grid, coords)
+    assert tuple(buf[0:3]) == (111, 0, 0)
+    assert tuple(buf[3:6]) == (0, 0, 222)
+
+
 class _FakeRoninHid:
     def __init__(self) -> None:
         self.closed = False
@@ -143,3 +161,31 @@ def test_ronin_driver_connect_delta_gate_and_restore():
     assert bytes(fake.user_colors) == orig_colors_copy
     assert bytes(fake.func_block) == orig_func_copy
     assert fake.closed is True
+
+
+def test_ronin_reconnect_preserves_original_snapshot_and_rejects_nak():
+    fake = _FakeRoninHid()
+    orig_colors_copy = bytes(fake.user_colors)
+    orig_func_copy = bytes(fake.func_block)
+
+    drv = EvoFoxRoninDriver(opener=lambda: fake, min_interval_s=0.0, delta_threshold=1)
+    assert drv.connect() is True
+    assert drv.send_grid(np.full((6, 14, 3), 180, dtype=np.uint8)) is True
+
+    # Simulate unexpected unplug/BT switch mid-movie, then reconnect
+    drv._close_only()
+    assert drv.connect() is True
+    # Restore must still restore pre-AmbiSync profile & colors, not mode 19 / 180
+    drv.restore_and_close()
+    assert bytes(fake.user_colors) == orig_colors_copy
+    assert bytes(fake.func_block) == orig_func_copy
+
+    # NAK (resp[7] == 0xFF) must be rejected by _query
+    class _NakHid(_FakeRoninHid):
+        def _reply(self, cmd: int, length: int, offset: int, payload: bytes) -> bytes:
+            r = bytearray(super()._reply(cmd, length, offset, payload))
+            r[7] = 0xFF
+            return bytes(r)
+
+    nak_drv = EvoFoxRoninDriver(opener=lambda: _NakHid())
+    assert nak_drv.connect() is False
