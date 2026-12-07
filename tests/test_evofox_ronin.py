@@ -1,0 +1,145 @@
+import numpy as np
+
+from ambisync.drivers.evofox_ronin import (
+    RONIN_CMD_GET_COLORS,
+    RONIN_CMD_GET_FUNC,
+    RONIN_CMD_GET_KEYMAP,
+    RONIN_CMD_GET_MATRIX,
+    RONIN_CMD_SET_COLORS,
+    RONIN_CMD_SET_FUNC,
+    RONIN_MODE_CUSTOM,
+    RONIN_REPORT_ID,
+    RONIN_RGB_MAX,
+    EvoFoxRoninDriver,
+    build_evision_packet,
+    build_ronin_slot_coords,
+    sample_grid_to_ronin_bytes,
+)
+
+
+def test_build_evision_packet_checksum_and_header():
+    payload = bytes([10, 20, 30, 40])
+    pkt = build_evision_packet(cmd=RONIN_CMD_SET_COLORS, offset=0x0150, data=payload)
+    assert len(pkt) == 64
+    assert pkt[0] == RONIN_REPORT_ID
+    expected_chk = sum(pkt[3:64]) & 0xFFFF
+    assert pkt[1] == (expected_chk & 0xFF)
+    assert pkt[2] == ((expected_chk >> 8) & 0xFF)
+    assert pkt[3] == RONIN_CMD_SET_COLORS
+    assert pkt[4] == len(payload)
+    assert pkt[5] == 0x50 and pkt[6] == 0x01
+    assert pkt[8:12] == payload
+
+
+def test_sample_grid_to_ronin_bytes_clamps_and_maps_left_right():
+    grid = np.zeros((6, 14, 3), dtype=np.uint8)
+    grid[:, :7] = [255, 10, 0]   # > 247 on R -> must clamp to 247
+    grid[:, 7:] = [0, 250, 255]  # > 247 on G, B -> must clamp to 247
+
+    slot_coords = [
+        (0, 0.05, 0.1),   # far left -> cidx 0
+        (5, 0.95, 0.8),   # far right -> cidx 5
+    ]
+    buf = sample_grid_to_ronin_bytes(grid, slot_coords)
+    assert len(buf) == 384
+    assert tuple(buf[0:3]) == (RONIN_RGB_MAX, 10, 0)
+    assert tuple(buf[15:18]) == (0, RONIN_RGB_MAX, RONIN_RGB_MAX)
+
+
+def test_build_ronin_slot_coords_uses_keymap_and_skips_ff():
+    keymap = bytearray(384)
+    # slot 0 = Esc (type 32, mod 0, code 41)
+    keymap[0:3] = bytes((32, 0, 41))
+    # slot 125 = Right Arrow (type 32, mod 0, code 79)
+    keymap[125 * 3 : 125 * 3 + 3] = bytes((32, 0, 79))
+
+    matrix = bytearray([0xFF] * 128)
+    matrix[0] = 0
+    matrix[125] = 100
+    matrix[2] = 0xFF  # unset -> skipped
+
+    coords = build_ronin_slot_coords(bytes(keymap), bytes(matrix))
+    cidxs = {cidx: (x, y) for cidx, x, y in coords}
+    assert 0 in cidxs and 100 in cidxs
+    assert len(coords) == 2
+    assert cidxs[0][0] < 0.15
+    assert cidxs[100][0] > 0.85
+
+
+class _FakeRoninHid:
+    def __init__(self) -> None:
+        self.closed = False
+        self.written: list[bytes] = []
+        self._pending_replies: list[bytes] = []
+        self.func_block = bytearray([0, 6, 4, 0, 0xFF, 0, 255, 247, 254] + [0] * 47)
+        self.user_colors = bytearray([100, 120, 140] * 128)
+        self.matrix = bytearray(range(128))
+        self.keymap = bytearray(384)
+        self.keymap[0:3] = bytes((32, 0, 41))
+        self.keymap[120 * 3 : 120 * 3 + 3] = bytes((32, 0, 79))
+
+    def _reply(self, cmd: int, length: int, offset: int, payload: bytes) -> bytes:
+        resp = bytearray(64)
+        resp[0] = RONIN_REPORT_ID
+        resp[3] = cmd
+        resp[4] = length
+        resp[5] = offset & 0xFF
+        resp[6] = (offset >> 8) & 0xFF
+        resp[7] = 0
+        resp[8 : 8 + len(payload)] = payload
+        return bytes(resp)
+
+    def write_report(self, data: bytes, timeout_ms: int = 500) -> bool:
+        self.written.append(bytes(data))
+        cmd = data[3]
+        ln = data[4]
+        off = data[5] | (data[6] << 8)
+        if cmd == RONIN_CMD_GET_FUNC:
+            self._pending_replies.append(self._reply(cmd, ln, off, bytes(self.func_block[:ln])))
+        elif cmd == RONIN_CMD_GET_COLORS:
+            self._pending_replies.append(self._reply(cmd, ln, off, bytes(self.user_colors[off : off + ln])))
+        elif cmd == RONIN_CMD_GET_MATRIX:
+            self._pending_replies.append(self._reply(cmd, ln, off, bytes(self.matrix[off : off + ln])))
+        elif cmd == RONIN_CMD_GET_KEYMAP:
+            self._pending_replies.append(self._reply(cmd, ln, off, bytes(self.keymap[off : off + ln])))
+        elif cmd == RONIN_CMD_SET_COLORS:
+            self.user_colors[off : off + ln] = data[8 : 8 + ln]
+            self._pending_replies.append(self._reply(cmd, ln, off, data[8 : 8 + ln]))
+        elif cmd == RONIN_CMD_SET_FUNC:
+            self.func_block[:ln] = data[8 : 8 + ln]
+            self._pending_replies.append(self._reply(cmd, ln, off, b""))
+        else:
+            self._pending_replies.append(self._reply(cmd, ln, off, b""))
+        return True
+
+    def read_report(self, size: int = 64, timeout_ms: int = 500) -> bytes | None:
+        return self._pending_replies.pop(0) if self._pending_replies else None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_ronin_driver_connect_delta_gate_and_restore():
+    missing = EvoFoxRoninDriver(opener=lambda: None)
+    assert missing.connect() is False
+    assert missing.send_grid(np.zeros((6, 14, 3), dtype=np.uint8)) is False
+
+    fake = _FakeRoninHid()
+    orig_colors_copy = bytes(fake.user_colors)
+    orig_func_copy = bytes(fake.func_block)
+
+    drv = EvoFoxRoninDriver(opener=lambda: fake, min_interval_s=0.0, delta_threshold=4)
+    assert drv.connect() is True
+    assert fake.func_block[1] == RONIN_MODE_CUSTOM
+
+    grid = np.full((6, 14, 3), 200, dtype=np.uint8)
+    assert drv.send_grid(grid) is True
+    writes_after_first = len(fake.written)
+    # Identical frame should be delta-gated (no extra HID writes)
+    assert drv.send_grid(grid) is True
+    assert len(fake.written) == writes_after_first
+
+    drv.restore_and_close()
+    assert bytes(fake.user_colors) == orig_colors_copy
+    assert bytes(fake.func_block) == orig_func_copy
+    assert fake.closed is True
