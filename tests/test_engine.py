@@ -1,0 +1,140 @@
+from dataclasses import replace
+import time
+
+import numpy as np
+
+from ambisync.config import PRESETS, GHelperState
+from ambisync.engine import AmbiSyncEngine
+
+
+class _FakeCapturer:
+    def __init__(self, frames: list[np.ndarray | None | Exception]) -> None:
+        self._frames = list(frames)
+        self._idx = 0
+        self.reinit_calls = 0
+        self.closed = False
+
+    def grab(self) -> np.ndarray | None:
+        item = self._frames[min(self._idx, len(self._frames) - 1)]
+        self._idx += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def reinit(self) -> None:
+        self.reinit_calls += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeAsus:
+    def __init__(self) -> None:
+        self.connected = False
+        self.frames: list[np.ndarray] = []
+        self.restored_states: list[GHelperState | None] = []
+
+    @property
+    def is_connected(self) -> bool:
+        return self.connected
+
+    def connect(self) -> bool:
+        self.connected = True
+        return True
+
+    def send_zones(self, zones_8: np.ndarray) -> bool:
+        self.frames.append(zones_8.copy())
+        return True
+
+    def restore_and_close(self, state: GHelperState | None = None) -> None:
+        self.connected = False
+        self.restored_states.append(state)
+
+
+class _FakeRonin:
+    def __init__(self, delay_s: float = 0.0) -> None:
+        self.connected = False
+        self.delay_s = delay_s
+        self.frames: list[np.ndarray] = []
+        self.restore_count = 0
+
+    @property
+    def is_connected(self) -> bool:
+        return self.connected
+
+    def connect(self) -> bool:
+        self.connected = True
+        return True
+
+    def send_grid(self, grid_6x14: np.ndarray) -> bool:
+        if self.delay_s > 0:
+            time.sleep(self.delay_s)
+        self.frames.append(grid_6x14.copy())
+        return True
+
+    def restore_and_close(self) -> None:
+        self.connected = False
+        self.restore_count += 1
+
+
+def test_engine_dispatches_latest_frames_and_recovers_from_capture_error():
+    frame_red = np.full((36, 64, 3), [220, 20, 20], dtype=np.uint8)
+    cap = _FakeCapturer([None, RuntimeError("DXGI reset"), frame_red])
+    asus = _FakeAsus()
+    ronin = _FakeRonin(delay_s=0.03)
+
+    engine = AmbiSyncEngine(
+        settings=replace(PRESETS["Anime"], target_fps=60),
+        capturer_factory=lambda idx: cap,
+        asus_driver=asus,
+        ronin_driver=ronin,
+        ghelper_state=GHelperState(aura_mode=24),
+    )
+    engine.start()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and (len(asus.frames) < 2 or len(ronin.frames) < 1):
+        time.sleep(0.02)
+
+    tel = engine.get_telemetry()
+    assert tel.asus_connected is True
+    assert tel.ronin_connected is True
+    assert cap.reinit_calls >= 1
+    assert len(asus.frames) >= 2
+    assert len(ronin.frames) >= 1
+
+    engine.stop()
+    assert cap.closed is True
+    assert len(asus.restored_states) == 1
+    assert ronin.restore_count == 1
+
+
+def test_engine_pause_and_resume_restores_and_reconnects():
+    frame_cyan = np.full((36, 64, 3), [10, 200, 240], dtype=np.uint8)
+    cap = _FakeCapturer([frame_cyan])
+    asus = _FakeAsus()
+    ronin = _FakeRonin()
+
+    engine = AmbiSyncEngine(
+        settings=PRESETS["Anime"],
+        capturer_factory=lambda idx: cap,
+        asus_driver=asus,
+        ronin_driver=ronin,
+        ghelper_state=GHelperState(aura_mode=24),
+    )
+    engine.start()
+    time.sleep(0.15)
+
+    engine.pause()
+    assert len(asus.restored_states) == 1
+    assert ronin.restore_count == 1
+    assert engine.is_paused is True
+
+    engine.resume()
+    time.sleep(0.15)
+    assert engine.is_paused is False
+    assert asus.is_connected is True
+    assert ronin.is_connected is True
+
+    engine.stop()
+    assert len(asus.restored_states) == 2
+    assert ronin.restore_count == 2
