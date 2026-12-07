@@ -312,6 +312,13 @@ class AmbiSyncEngine:
     def _capture_loop(self) -> None:
         ema_fps = 0.0
         last_tick = time.perf_counter()
+        com_inited = False
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+            com_inited = True
+        except Exception:
+            pass
         logged_first_frame = False
         try:
             while not self._stop_event.is_set():
@@ -363,3 +370,9 @@ class AmbiSyncEngine:
                 except Exception:
                     pass
                 self._capturer = None
+            if com_inited:
+                try:
+                    import comtypes
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass

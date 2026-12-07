@@ -50,3 +50,34 @@ def test_gdi_ctypes_64bit_signatures_configured():
     assert capture._user32.GetDC.restype is ctypes.wintypes.HDC
     assert capture._gdi32.CreateCompatibleDC.restype is ctypes.wintypes.HDC
     assert capture._gdi32.CreateCompatibleBitmap.restype is ctypes.wintypes.HBITMAP
+
+
+def test_screen_capturer_falls_back_to_gdi_when_dxgi_grab_throws():
+    sample = "Device[0] Output[0]: Res:(1920, 1200) Rot:0 Primary:True\n"
+    create_calls = 0
+
+    class _CrashingCam:
+        def grab(self):
+            raise RuntimeError("DXGI grab bug")
+
+        def release(self):
+            pass
+
+    def fake_create(**_kwargs):
+        nonlocal create_calls
+        create_calls += 1
+        return _CrashingCam()
+
+    gdi_frame = np.full((54, 96, 3), 88, dtype=np.uint8)
+    with patch.object(capture.dxcam, "output_info", return_value=sample), patch.object(
+        capture.dxcam, "create", side_effect=fake_create
+    ), patch.object(capture, "_gdi_grab_rgb", return_value=gdi_frame):
+        cap = capture.ScreenCapturer(monitor_index=0)
+        assert cap.backend_name == "DXGI"
+        # After at most 2 grab failures, it must fall back to GDI instead of looping dxcam.create()
+        for _ in range(5):
+            res = cap.grab()
+        assert cap.backend_name == "GDI"
+        assert create_calls <= 2
+        assert res is not None and res.shape == (54, 96, 3)
+        cap.close()

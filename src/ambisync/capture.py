@@ -33,6 +33,12 @@ _user32.GetDC.restype = wintypes.HDC
 _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
 _user32.ReleaseDC.restype = ctypes.c_int
 
+_MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+)
+_user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p, _MONITORENUMPROC, wintypes.LPARAM]
+_user32.EnumDisplayMonitors.restype = wintypes.BOOL
+
 _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 _gdi32.CreateCompatibleDC.restype = wintypes.HDC
 _gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
@@ -88,10 +94,26 @@ def list_monitors() -> list[str]:
     return [label for label, _, _ in list_monitor_targets()]
 
 
-def _gdi_grab_rgb(out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
-    """Capture primary desktop downscaled to `out_w x out_h` RGB via GDI StretchBlt."""
-    w_scr = _user32.GetSystemMetrics(0)
-    h_scr = _user32.GetSystemMetrics(1)
+def _get_monitor_rect(monitor_index: int) -> tuple[int, int, int, int]:
+    """Return `(left, top, width, height)` in virtual screen coordinates."""
+    rects: list[tuple[int, int, int, int]] = []
+
+    def _cb(_hmon, _hdc, lprect, _lparam):
+        r = lprect.contents
+        rects.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        return True
+
+    proc = _MONITORENUMPROC(_cb)
+    _user32.EnumDisplayMonitors(None, None, proc, 0)
+    if rects:
+        idx = min(max(0, monitor_index), len(rects) - 1)
+        return rects[idx]
+    return (0, 0, max(1, _user32.GetSystemMetrics(0)), max(1, _user32.GetSystemMetrics(1)))
+
+
+def _gdi_grab_rgb(monitor_index: int = 0, out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
+    """Capture target monitor downscaled to `out_w x out_h` RGB via GDI StretchBlt."""
+    sx, sy, w_scr, h_scr = _get_monitor_rect(monitor_index)
     if w_scr <= 0 or h_scr <= 0:
         return None
     hdc_scr = _user32.GetDC(0)
@@ -109,7 +131,7 @@ def _gdi_grab_rgb(out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
             return None
         old = _gdi32.SelectObject(hdc_mem, hbmp)
         _gdi32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR
-        ok = _gdi32.StretchBlt(hdc_mem, 0, 0, out_w, out_h, hdc_scr, 0, 0, w_scr, h_scr, 0x00CC0020)
+        ok = _gdi32.StretchBlt(hdc_mem, 0, 0, out_w, out_h, hdc_scr, sx, sy, w_scr, h_scr, 0x00CC0020)
         if not ok:
             return None
         bmi = _BITMAPINFOHEADER()
@@ -119,9 +141,9 @@ def _gdi_grab_rgb(out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
         bmi.biPlanes = 1
         bmi.biBitCount = 24
         buf = (ctypes.c_ubyte * (out_w * out_h * 3))()
-        if _gdi32.GetDIBits(hdc_mem, hbmp, 0, h_out := out_h, buf, ctypes.byref(bmi), 0) == 0:
+        if _gdi32.GetDIBits(hdc_mem, hbmp, 0, out_h, buf, ctypes.byref(bmi), 0) == 0:
             return None
-        arr = np.frombuffer(buf, dtype=np.uint8).reshape((h_out, out_w, 3))
+        arr = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3))
         return arr[:, :, ::-1].copy()
     finally:
         if hdc_mem and old:
@@ -134,19 +156,24 @@ def _gdi_grab_rgb(out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
 
 
 class ScreenCapturer:
-    """DXGI Desktop Duplication capturer with automatic recovery and GDI fallback."""
+    """DXGI Desktop Duplication capturer with bounded failure failover to GDI StretchBlt."""
 
     def __init__(self, monitor_index: int = 0) -> None:
         self.monitor_index = monitor_index
         self._cam = None
+        self._dxgi_failures = 0
+        self._dxgi_disabled = False
         self._last_dxgi_attempt = 0.0
         self.backend_name = "init"
         self.reinit()
 
     def reinit(self) -> None:
-        """Recreate the DXGI camera, falling back to GDI StretchBlt on access/desktop errors."""
+        """Initialize DXGI camera if not disabled, otherwise stay cleanly on GDI StretchBlt."""
         self.close()
         self._last_dxgi_attempt = time.monotonic()
+        if self._dxgi_disabled:
+            self.backend_name = "GDI"
+            return
         targets = list_monitor_targets()
         idx = min(max(0, self.monitor_index), len(targets) - 1)
         _, dev_idx, out_idx = targets[idx]
@@ -160,20 +187,30 @@ class ScreenCapturer:
             _log.warning("DXGI create failed (%r); falling back to GDI StretchBlt", exc)
 
     def grab(self) -> np.ndarray | None:
-        """Grab latest RGB frame, returning None when unchanged or desktop is unavailable."""
+        """Grab latest RGB frame, automatically failing over to GDI if DXGI grab throws."""
         if self._cam is not None:
             try:
-                return self._cam.grab()
-            except Exception:
+                frame = self._cam.grab()
+                self._dxgi_failures = 0
+                return frame
+            except Exception as exc:
+                self._dxgi_failures += 1
+                _log.warning("DXGI grab failed #%d (%r)", self._dxgi_failures, exc)
+                if self._dxgi_failures >= 2:
+                    self._dxgi_disabled = True
+                    self.close()
+                    self.backend_name = "GDI"
+                    _log.info("Switched capture backend to GDI StretchBlt after repeated DXGI errors")
+                    return _gdi_grab_rgb(self.monitor_index)
                 self.reinit()
                 return None
 
-        if (time.monotonic() - self._last_dxgi_attempt) > 4.0:
+        if not self._dxgi_disabled and (time.monotonic() - self._last_dxgi_attempt) > 10.0:
             self.reinit()
             if self._cam is not None:
                 return self.grab()
 
-        return _gdi_grab_rgb()
+        return _gdi_grab_rgb(self.monitor_index)
 
     def close(self) -> None:
         if self._cam is not None:
