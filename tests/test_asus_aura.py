@@ -83,5 +83,5 @@ def test_asus_driver_lifecycle_and_missing_device():
 
     drv.restore_and_close(GHelperState(aura_mode=24, color1=(100, 150, 200)))
     assert fake.features[-1][:3] == bytes([0x5D, 0xBC, 0x00])
-    assert len(fake.writes) == 3
+    assert len(fake.writes) == 4
     assert fake.closed is True
