@@ -1,17 +1,18 @@
 import numpy as np
 
 from ambisync.drivers.evofox_ronin import (
+    RONIN_CMD_END_DYNAMIC_COLORS,
     RONIN_CMD_GET_COLORS,
     RONIN_CMD_GET_FUNC,
     RONIN_CMD_GET_KEYMAP,
     RONIN_CMD_GET_MATRIX,
+    RONIN_CMD_SEND_DYNAMIC_COLORS,
     RONIN_CMD_SET_COLORS,
     RONIN_CMD_SET_FUNC,
     RONIN_CMD_START_COMM,
     RONIN_CMD_STOP_COMM,
     RONIN_MODE_CUSTOM,
     RONIN_REPORT_ID,
-    RONIN_REQUIRES_COMMIT,
     RONIN_RGB_MAX,
     EvoFoxRoninDriver,
     build_evision_packet,
@@ -94,7 +95,10 @@ class _FakeRoninHid:
         self._pending_replies: list[bytes] = []
         self.func_block = bytearray([0, 6, 4, 0, 0xFF, 0, 255, 247, 254] + [0] * 47)
         self.user_colors = bytearray([100, 120, 140] * 128)
+        self.dynamic_colors = bytearray(384)
+        self.dynamic_active = False
         self.matrix = bytearray(range(128))
+        self.matrix[71] = 0xFF
         self.keymap = bytearray(384)
         self.keymap[0:3] = bytes((32, 0, 41))
         self.keymap[120 * 3 : 120 * 3 + 3] = bytes((32, 0, 79))
@@ -126,6 +130,13 @@ class _FakeRoninHid:
         elif cmd == RONIN_CMD_SET_COLORS:
             self.user_colors[off : off + ln] = data[8 : 8 + ln]
             self._pending_replies.append(self._reply(cmd, ln, off, data[8 : 8 + ln]))
+        elif cmd == RONIN_CMD_SEND_DYNAMIC_COLORS:
+            self.dynamic_active = True
+            self.dynamic_colors[off : off + ln] = data[8 : 8 + ln]
+            self._pending_replies.append(self._reply(cmd, ln, off, b""))
+        elif cmd == RONIN_CMD_END_DYNAMIC_COLORS:
+            self.dynamic_active = False
+            self._pending_replies.append(self._reply(cmd, ln, off, b""))
         elif cmd == RONIN_CMD_SET_FUNC:
             self.func_block[:ln] = data[8 : 8 + ln]
             self._pending_replies.append(self._reply(cmd, ln, off, b""))
@@ -140,7 +151,7 @@ class _FakeRoninHid:
         self.closed = True
 
 
-def test_ronin_driver_connect_delta_gate_and_restore():
+def test_ronin_driver_uses_volatile_dynamic_mode_without_flash_commits():
     missing = EvoFoxRoninDriver(opener=lambda: None)
     assert missing.connect() is False
     assert missing.send_grid(np.zeros((6, 14, 3), dtype=np.uint8)) is False
@@ -149,29 +160,54 @@ def test_ronin_driver_connect_delta_gate_and_restore():
     orig_colors_copy = bytes(fake.user_colors)
     orig_func_copy = bytes(fake.func_block)
 
-    drv = EvoFoxRoninDriver(opener=lambda: fake, min_interval_s=0.0, delta_threshold=4)
+    clock = [10.0]
+    drv = EvoFoxRoninDriver(
+        opener=lambda: fake,
+        min_interval_s=0.0,
+        keepalive_interval_s=0.12,
+        delta_threshold=4,
+        clock=lambda: clock[0],
+    )
     assert drv.connect() is True
-    assert fake.func_block[1] == RONIN_MODE_CUSTOM
+    # Connect must NOT overwrite onboard profile or flash mode (causes blink/flicker)
+    assert fake.func_block == orig_func_copy
+    assert RONIN_CMD_START_COMM not in [p[3] for p in fake.written]
 
-    assert RONIN_REQUIRES_COMMIT is True
     grid = np.full((6, 14, 3), 200, dtype=np.uint8)
     writes_before = len(fake.written)
     assert drv.send_grid(grid) is True
     cmds_sent = [p[3] for p in fake.written[writes_before:]]
-    assert cmds_sent[0] == RONIN_CMD_START_COMM
-    assert cmds_sent[-1] == RONIN_CMD_STOP_COMM
+    assert all(c == RONIN_CMD_SEND_DYNAMIC_COLORS for c in cmds_sent)
+    assert RONIN_CMD_START_COMM not in cmds_sent
+    assert RONIN_CMD_STOP_COMM not in cmds_sent
+    assert RONIN_CMD_SET_COLORS not in cmds_sent
+    assert fake.dynamic_active is True
+    assert tuple(fake.dynamic_colors[0:3]) == (200, 200, 200)
+
+    # Identical frame within keepalive window should be delta-gated (0 USB writes)
+    clock[0] = 10.05
     writes_after_first = len(fake.written)
-    # Identical frame should be delta-gated (no extra HID writes)
     assert drv.send_grid(grid) is True
     assert len(fake.written) == writes_after_first
 
+    # After keepalive interval elapses on a static frame, send a 1-packet 0x12 keepalive
+    clock[0] = 10.20
+    assert drv.send_grid(grid) is True
+    keepalive_pkts = fake.written[writes_after_first:]
+    assert len(keepalive_pkts) == 1
+    assert keepalive_pkts[0][3] == RONIN_CMD_SEND_DYNAMIC_COLORS
+    # Unused cidx 71 -> offset 71*3=213 so live key colors aren't touched
+    assert (keepalive_pkts[0][5] | (keepalive_pkts[0][6] << 8)) == 71 * 3
+
     drv.restore_and_close()
+    assert fake.dynamic_active is False
+    assert any(p[3] == RONIN_CMD_END_DYNAMIC_COLORS for p in fake.written)
     assert bytes(fake.user_colors) == orig_colors_copy
     assert bytes(fake.func_block) == orig_func_copy
     assert fake.closed is True
 
 
-def test_ronin_reconnect_preserves_original_snapshot_and_rejects_nak():
+def test_ronin_reconnect_and_nak_rejection():
     fake = _FakeRoninHid()
     orig_colors_copy = bytes(fake.user_colors)
     orig_func_copy = bytes(fake.func_block)
@@ -183,7 +219,6 @@ def test_ronin_reconnect_preserves_original_snapshot_and_rejects_nak():
     # Simulate unexpected unplug/BT switch mid-movie, then reconnect
     drv._close_only()
     assert drv.connect() is True
-    # Restore must still restore pre-AmbiSync profile & colors, not mode 19 / 180
     drv.restore_and_close()
     assert bytes(fake.user_colors) == orig_colors_copy
     assert bytes(fake.func_block) == orig_func_copy

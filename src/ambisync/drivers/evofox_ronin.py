@@ -23,15 +23,14 @@ RONIN_CMD_SET_FUNC = 0x06
 RONIN_CMD_GET_KEYMAP = 0x07
 RONIN_CMD_GET_COLORS = 0x0A
 RONIN_CMD_SET_COLORS = 0x0B
+RONIN_CMD_SEND_DYNAMIC_COLORS = 0x12
+RONIN_CMD_END_DYNAMIC_COLORS = 0x13
 RONIN_CMD_GET_MATRIX = 0x1B
 
 RONIN_MODE_CUSTOM = 19
 RONIN_RGB_MAX = 247
 RONIN_CHUNK_SIZE = 56
 RONIN_COLOR_BYTES = 384  # 128 slots * 3 bytes RGB
-
-# Live hardware test confirmed 0x0B requires START_COMM/STOP_COMM (0x01/0x02) to latch physical LEDs.
-RONIN_REQUIRES_COMMIT = True
 
 # Normalized (x, y) coordinates from 320f_5055_2 layout scaled to TKL width (max_x = 0.805 -> ~0.97).
 _RAW_USAGE_COORDS: dict[int, tuple[float, float]] = {
@@ -152,24 +151,27 @@ def sample_grid_to_ronin_bytes(
 
 
 class EvoFoxRoninDriver:
-    """Manages EvoFox Ronin (`320F:5055`) per-key RGB streaming and profile restore."""
+    """Manages EvoFox Ronin (`320F:5055`) volatile direct RGB streaming (`0x12`/`0x13`)."""
 
     def __init__(
         self,
         opener: Callable[[], _RoninTransport | None] | None = None,
-        min_interval_s: float = 0.08,
+        min_interval_s: float = 0.033,
+        keepalive_interval_s: float = 0.12,
         delta_threshold: int = 6,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._opener = opener or (
             lambda: open_first_hid(RONIN_VID, RONIN_PID, RONIN_USAGE_PAGE, RONIN_USAGE)
         )
+        self._clock = clock or time.monotonic
         self._transport: _RoninTransport | None = None
-        self._orig_func: bytes | None = None
-        self._orig_colors: bytes | None = None
         self._slot_coords: list[tuple[int, float, float]] = []
+        self._keepalive_offset: int | None = None
         self._last_sent: np.ndarray | None = None
         self._last_write_ts: float = 0.0
         self._min_interval_s = min_interval_s
+        self._keepalive_interval_s = keepalive_interval_s
         self._delta_threshold = delta_threshold
 
     @property
@@ -202,32 +204,25 @@ class EvoFoxRoninDriver:
             out.extend(resp[8 : 8 + ln])
         return bytes(out)
 
-    def _write_colors_buffer(self, buf: bytes, commit: bool) -> bool:
-        if commit and self._query(RONIN_CMD_START_COMM) is None:
-            return False
+    def _write_dynamic_colors(self, buf: bytes) -> bool:
         for off in range(0, RONIN_COLOR_BYTES, RONIN_CHUNK_SIZE):
             chunk = buf[off : off + RONIN_CHUNK_SIZE]
-            if self._query(RONIN_CMD_SET_COLORS, offset=off, data=chunk) is None:
+            if self._query(RONIN_CMD_SEND_DYNAMIC_COLORS, offset=off, data=chunk) is None:
                 return False
-        if commit and self._query(RONIN_CMD_STOP_COMM) is None:
-            return False
         return True
 
+    def _send_keepalive(self) -> bool:
+        if self._keepalive_offset is not None:
+            return self._query(RONIN_CMD_SEND_DYNAMIC_COLORS, offset=self._keepalive_offset, data=b"\x00") is not None
+        head = bytes(self._last_sent[:3]) if self._last_sent is not None else b"\x00\x00\x00"
+        return self._query(RONIN_CMD_SEND_DYNAMIC_COLORS, offset=0, data=head) is not None
+
     def connect(self) -> bool:
-        """Open Ronin HID endpoint, snapshot profile/colors, read layout, and enter Custom mode."""
+        """Open Ronin HID endpoint and read layout without modifying onboard flash profile."""
         if self._transport is None:
             self._transport = self._opener()
         if self._transport is None:
             return False
-
-        if self._orig_func is None:
-            func_resp = self._query(RONIN_CMD_GET_FUNC, offset=0, length=56)
-            orig_colors = self._read_chunked(RONIN_CMD_GET_COLORS, RONIN_COLOR_BYTES)
-            if not func_resp or orig_colors is None:
-                self._close_only()
-                return False
-            self._orig_func = bytes(func_resp[8:64])
-            self._orig_colors = orig_colors
 
         if not self._slot_coords:
             matrix = self._read_chunked(RONIN_CMD_GET_MATRIX, 128)
@@ -236,38 +231,36 @@ class EvoFoxRoninDriver:
                 self._close_only()
                 return False
             self._slot_coords = build_ronin_slot_coords(keymap, matrix)
+            used_cidxs = {cidx for cidx, _, _ in self._slot_coords}
+            unused = next((cidx for cidx in range(128) if cidx not in used_cidxs), None)
+            self._keepalive_offset = None if unused is None else unused * 3
 
         self._last_sent = None
-
-        blk = bytearray(self._orig_func)
-        blk[1] = RONIN_MODE_CUSTOM
-        blk[2] = 4  # max brightness; intensity is scaled via RGB frames
-        blk[5] = 0  # disable rainbow override
-        if (
-            self._query(RONIN_CMD_START_COMM) is None
-            or self._query(RONIN_CMD_SET_FUNC, offset=0, data=bytes(blk)) is None
-            or self._query(RONIN_CMD_STOP_COMM) is None
-        ):
-            self._close_only()
-            return False
+        self._last_write_ts = 0.0
         return True
 
     def send_grid(self, grid_6x14: np.ndarray) -> bool:
-        """Stream `(6, 14, 3)` spatial frame with rate-limiting and perceptual delta-gating."""
+        """Stream `(6, 14, 3)` spatial frame over volatile `0x12` Direct mode with keepalive."""
         if self._transport is None:
             return False
 
-        now = time.monotonic()
-        if (now - self._last_write_ts) < self._min_interval_s:
+        now = self._clock()
+        if self._last_sent is not None and (now - self._last_write_ts) < self._min_interval_s:
             return True
 
         buf = sample_grid_to_ronin_bytes(grid_6x14, self._slot_coords)
         arr = np.frombuffer(buf, dtype=np.uint8)
         if self._last_sent is not None:
             if int(np.abs(arr.astype(np.int16) - self._last_sent.astype(np.int16)).max()) < self._delta_threshold:
-                return True
+                if (now - self._last_write_ts) < self._keepalive_interval_s:
+                    return True
+                if self._send_keepalive():
+                    self._last_write_ts = now
+                    return True
+                self._close_only()
+                return False
 
-        if self._write_colors_buffer(buf, commit=RONIN_REQUIRES_COMMIT):
+        if self._write_dynamic_colors(buf):
             self._last_sent = arr.copy()
             self._last_write_ts = now
             return True
@@ -276,25 +269,17 @@ class EvoFoxRoninDriver:
         return False
 
     def restore_and_close(self) -> None:
-        """Restore snapshotted per-key colors and lighting mode, then close handle."""
+        """Exit volatile `0x12` Direct mode via `0x13` so onboard lighting resumes, then close."""
         if self._transport is None:
-            self._orig_func = None
-            self._orig_colors = None
             return
         try:
-            if self._orig_colors is not None:
-                self._write_colors_buffer(self._orig_colors, commit=True)
-            if self._orig_func is not None:
-                self._query(RONIN_CMD_START_COMM)
-                self._query(RONIN_CMD_SET_FUNC, offset=0, data=self._orig_func)
-                self._query(RONIN_CMD_STOP_COMM)
+            self._query(RONIN_CMD_END_DYNAMIC_COLORS)
         finally:
-            self._orig_func = None
-            self._orig_colors = None
             self._close_only()
 
     def _close_only(self) -> None:
         self._last_sent = None
+        self._last_write_ts = 0.0
         if self._transport is not None:
             try:
                 self._transport.close()
