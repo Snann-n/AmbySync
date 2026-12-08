@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+from pathlib import Path
 import signal
 import threading
 import tkinter as tk
@@ -13,7 +14,15 @@ from PIL import Image, ImageDraw
 import pystray
 
 from ambisync.capture import list_monitors
-from ambisync.config import PRESETS, SyncSettings, load_user_settings, save_user_settings
+from ambisync.config import (
+    PRESETS,
+    SyncSettings,
+    default_icon_path,
+    is_autostart_enabled,
+    load_user_settings,
+    save_user_settings,
+    set_autostart_enabled,
+)
 from ambisync.engine import AmbiSyncEngine
 
 ctk.set_appearance_mode("dark")
@@ -46,6 +55,19 @@ def create_tray_icon_image(paused: bool = False) -> Image.Image:
     return img
 
 
+def ensure_app_icon(target_path: Path | None = None) -> Path | None:
+    """Create a multi-size Windows `.ico` from the spectrum badge if missing."""
+    path = target_path or default_icon_path()
+    try:
+        if not path.exists() or path.stat().st_size == 0:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            img = create_tray_icon_image(paused=False)
+            img.save(path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])
+        return path
+    except OSError:
+        return None
+
+
 class AmbiSyncApp:
     """Desktop HUD + system tray controller managing the AmbiSyncEngine lifecycle."""
 
@@ -58,16 +80,24 @@ class AmbiSyncApp:
 
         self.root = ctk.CTk()
         self.root.title("AmbiSync — Anime & Cinema RGB")
-        self.root.geometry("450x680")
+        self.root.geometry("450x740")
         self.root.resizable(False, False)
         self.root.configure(fg_color=_BG)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+        ico = ensure_app_icon()
+        if ico is not None:
+            try:
+                self.root.iconbitmap(str(ico))
+            except Exception:
+                pass
 
         self._ronin_cells: list[list[int]] = []
         self._asus_cells: list[int] = []
         self._sliders_updating = False
         self._quit_requested = False
         self._last_fit_h = 0
+        self._ui_tick = 0
+        self._known_monitors: list[str] = []
         self._build_ui()
         self._fit_window_height()
 
@@ -89,17 +119,38 @@ class AmbiSyncApp:
         self.fps_lbl = ctk.CTkLabel(hdr, text="0.0 FPS · DXGI", font=("Consolas", 12), height=20, text_color=_CYAN)
         self.fps_lbl.pack(side="right")
 
-        # Device badges card
+        # Device badges & enable toggles card
         dev_card = ctk.CTkFrame(self.root, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
         dev_card.pack(fill="x", **pad, pady=(0, 8))
         row_dev = ctk.CTkFrame(dev_card, fg_color="transparent")
         row_dev.pack(fill="x", padx=12, pady=8)
-        self.asus_badge = ctk.CTkLabel(
-            row_dev, text="● ROG Strix (8 zones)", font=("Segoe UI", 12, "bold"), height=18, text_color=_MUTED
+        self.asus_en_var = ctk.BooleanVar(value=self.settings.asus_enabled)
+        self.asus_badge = ctk.CTkCheckBox(
+            row_dev,
+            text="● ROG Strix (8 zones)",
+            variable=self.asus_en_var,
+            command=self._on_slider_change,
+            font=("Segoe UI", 12, "bold"),
+            text_color=_MUTED,
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color="#0891b2",
+            hover_color="#0e7490",
         )
         self.asus_badge.pack(side="left")
-        self.ronin_badge = ctk.CTkLabel(
-            row_dev, text="● EvoFox Ronin (Per-Key)", font=("Segoe UI", 12, "bold"), height=18, text_color=_MUTED
+
+        self.ronin_en_var = ctk.BooleanVar(value=self.settings.ronin_enabled)
+        self.ronin_badge = ctk.CTkCheckBox(
+            row_dev,
+            text="● EvoFox Ronin (Per-Key)",
+            variable=self.ronin_en_var,
+            command=self._on_slider_change,
+            font=("Segoe UI", 12, "bold"),
+            text_color=_MUTED,
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color="#0891b2",
+            hover_color="#0e7490",
         )
         self.ronin_badge.pack(side="right")
 
@@ -148,8 +199,19 @@ class AmbiSyncApp:
         self.smooth_val, self.smooth_sl = self._add_slider(sl_card, "Pan Smoothness", 0.05, 0.85, self._on_slider_change)
         self.floor_val, self.floor_sl = self._add_slider(sl_card, "Dark Ambient Floor", 0, 28, self._on_slider_change, steps=28)
 
+        # Compact side-by-side per-device brightness trims
+        trims = ctk.CTkFrame(sl_card, fg_color="transparent")
+        trims.pack(fill="x", padx=12, pady=(2, 2))
+        trims.grid_columnconfigure((0, 1), weight=1)
+        left_trim = ctk.CTkFrame(trims, fg_color="transparent")
+        left_trim.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.asus_trim_val, self.asus_trim_sl = self._add_slider(left_trim, "ASUS Trim", 0.2, 1.0, self._on_slider_change, steps=16)
+        right_trim = ctk.CTkFrame(trims, fg_color="transparent")
+        right_trim.grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        self.ronin_trim_val, self.ronin_trim_sl = self._add_slider(right_trim, "Ronin Trim", 0.2, 1.0, self._on_slider_change, steps=16)
+
         opts = ctk.CTkFrame(sl_card, fg_color="transparent")
-        opts.pack(fill="x", padx=12, pady=(4, 8))
+        opts.pack(fill="x", padx=12, pady=(4, 4))
         self.crop_var = ctk.BooleanVar(value=self.settings.black_bar_crop)
         self.crop_sw = ctk.CTkSwitch(
             opts,
@@ -161,6 +223,7 @@ class AmbiSyncApp:
         self.crop_sw.pack(side="left")
 
         monitors = list_monitors()
+        self._known_monitors = list(monitors)
         self.mon_menu = ctk.CTkOptionMenu(
             opts,
             values=monitors,
@@ -172,6 +235,18 @@ class AmbiSyncApp:
         sel_idx = min(self.settings.monitor_index, len(monitors) - 1)
         self.mon_menu.set(monitors[sel_idx])
         self.mon_menu.pack(side="right")
+
+        opts2 = ctk.CTkFrame(sl_card, fg_color="transparent")
+        opts2.pack(fill="x", padx=12, pady=(2, 8))
+        self.autostart_var = ctk.BooleanVar(value=is_autostart_enabled())
+        self.autostart_sw = ctk.CTkSwitch(
+            opts2,
+            text="Start at Windows Login (Tray)",
+            variable=self.autostart_var,
+            command=self._on_autostart_toggle,
+            progress_color="#0891b2",
+        )
+        self.autostart_sw.pack(side="left")
 
         # Footer controls
         ftr = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -243,6 +318,14 @@ class AmbiSyncApp:
             rid = self.preview_canvas.create_rectangle(x0, 94, x0 + 45, 106, fill="#11151f", outline="")
             self._asus_cells.append(rid)
 
+    def _update_slider_labels(self) -> None:
+        self.brightness_val.configure(text=f"{int(self.settings.brightness * 100)}%")
+        self.vibrancy_val.configure(text=f"{self.settings.vibrancy:.2f}x")
+        self.smooth_val.configure(text=f"{self.settings.smoothness:.2f}")
+        self.floor_val.configure(text=f"{self.settings.dark_floor}")
+        self.asus_trim_val.configure(text=f"{int(self.settings.asus_brightness * 100)}%")
+        self.ronin_trim_val.configure(text=f"{int(self.settings.ronin_brightness * 100)}%")
+
     def _sync_widgets_from_settings(self) -> None:
         self._sliders_updating = True
         try:
@@ -250,11 +333,12 @@ class AmbiSyncApp:
             self.vibrancy_sl.set(self.settings.vibrancy)
             self.smooth_sl.set(self.settings.smoothness)
             self.floor_sl.set(self.settings.dark_floor)
+            self.asus_trim_sl.set(self.settings.asus_brightness)
+            self.ronin_trim_sl.set(self.settings.ronin_brightness)
+            self.asus_en_var.set(self.settings.asus_enabled)
+            self.ronin_en_var.set(self.settings.ronin_enabled)
             self.crop_var.set(self.settings.black_bar_crop)
-            self.brightness_val.configure(text=f"{int(self.settings.brightness * 100)}%")
-            self.vibrancy_val.configure(text=f"{self.settings.vibrancy:.2f}x")
-            self.smooth_val.configure(text=f"{self.settings.smoothness:.2f}")
-            self.floor_val.configure(text=f"{self.settings.dark_floor}")
+            self._update_slider_labels()
         finally:
             self._sliders_updating = False
 
@@ -262,7 +346,14 @@ class AmbiSyncApp:
         if name not in PRESETS:
             return
         base = PRESETS[name]
-        self.settings = replace(base, monitor_index=self.settings.monitor_index)
+        self.settings = replace(
+            base,
+            monitor_index=self.settings.monitor_index,
+            asus_enabled=self.settings.asus_enabled,
+            ronin_enabled=self.settings.ronin_enabled,
+            asus_brightness=self.settings.asus_brightness,
+            ronin_brightness=self.settings.ronin_brightness,
+        )
         self._sync_widgets_from_settings()
         self.engine.update_settings(self.settings)
         save_user_settings(self.settings)
@@ -278,14 +369,20 @@ class AmbiSyncApp:
             vibrancy=round(float(self.vibrancy_sl.get()), 2),
             smoothness=round(float(self.smooth_sl.get()), 2),
             dark_floor=int(round(float(self.floor_sl.get()))),
+            asus_brightness=round(float(self.asus_trim_sl.get()), 2),
+            ronin_brightness=round(float(self.ronin_trim_sl.get()), 2),
+            asus_enabled=bool(self.asus_en_var.get()),
+            ronin_enabled=bool(self.ronin_en_var.get()),
             black_bar_crop=bool(self.crop_var.get()),
         )
-        self.brightness_val.configure(text=f"{int(self.settings.brightness * 100)}%")
-        self.vibrancy_val.configure(text=f"{self.settings.vibrancy:.2f}x")
-        self.smooth_val.configure(text=f"{self.settings.smoothness:.2f}")
-        self.floor_val.configure(text=f"{self.settings.dark_floor}")
+        self._update_slider_labels()
         self.engine.update_settings(self.settings)
         save_user_settings(self.settings)
+
+    def _on_autostart_toggle(self) -> None:
+        want = bool(self.autostart_var.get())
+        if not set_autostart_enabled(want):
+            self.autostart_var.set(is_autostart_enabled())
 
     def _on_monitor_change(self, label: str) -> None:
         monitors = list_monitors()
@@ -352,19 +449,35 @@ class AmbiSyncApp:
             return
         if self._closing:
             return
+        self._ui_tick += 1
+        if self._ui_tick % 30 == 0:
+            monitors = list_monitors()
+            if monitors != self._known_monitors:
+                self._known_monitors = list(monitors)
+                self.mon_menu.configure(values=monitors)
+                sel_idx = min(self.settings.monitor_index, len(monitors) - 1)
+                self.mon_menu.set(monitors[sel_idx])
+
         tel = self.engine.get_telemetry()
         self.fps_lbl.configure(
             text=("PAUSED" if tel.paused else f"{tel.fps:.1f} FPS · {tel.capture_backend}"),
             text_color=_AMBER if tel.paused else _CYAN,
         )
-        self.asus_badge.configure(
-            text="● ROG Strix (8 zones)" if tel.asus_connected else "○ ROG Strix (Offline)",
-            text_color=_GREEN if tel.asus_connected else _RED,
-        )
-        self.ronin_badge.configure(
-            text="● EvoFox Ronin (Per-Key)" if tel.ronin_connected else "○ EvoFox Ronin (Offline)",
-            text_color=_GREEN if tel.ronin_connected else _RED,
-        )
+        if not self.settings.asus_enabled:
+            asus_txt, asus_col = "○ ROG Strix (Disabled)", _MUTED
+        elif tel.asus_connected:
+            asus_txt, asus_col = "● ROG Strix (8 zones)", _GREEN
+        else:
+            asus_txt, asus_col = "○ ROG Strix (Offline)", _RED
+        self.asus_badge.configure(text=asus_txt, text_color=asus_col)
+
+        if not self.settings.ronin_enabled:
+            ronin_txt, ronin_col = "○ EvoFox Ronin (Disabled)", _MUTED
+        elif tel.ronin_connected:
+            ronin_txt, ronin_col = "● EvoFox Ronin (Per-Key)", _GREEN
+        else:
+            ronin_txt, ronin_col = "○ EvoFox Ronin (Offline)", _RED
+        self.ronin_badge.configure(text=ronin_txt, text_color=ronin_col)
 
         notices: list[str] = []
         if tel.ghelper_polling_conflict:

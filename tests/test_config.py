@@ -5,9 +5,12 @@ from ambisync.config import (
     PRESETS,
     GHelperState,
     SyncSettings,
+    autostart_command,
+    is_autostart_enabled,
     load_user_settings,
     read_ghelper_state,
     save_user_settings,
+    set_autostart_enabled,
 )
 
 
@@ -69,8 +72,58 @@ def test_save_and_load_user_settings_round_trip(tmp_path: Path):
         black_bar_crop=True,
         target_fps=45,
         monitor_index=1,
+        asus_enabled=False,
+        ronin_enabled=True,
+        asus_brightness=0.75,
+        ronin_brightness=0.60,
     )
     save_user_settings(custom, settings_path)
     loaded = load_user_settings(settings_path)
     assert loaded == custom
     assert load_user_settings(tmp_path / "missing.json") == PRESETS["Anime"]
+
+
+def test_autostart_registry_helpers_round_trip():
+    import winreg
+    from unittest.mock import patch
+
+    store: dict[str, str] = {}
+
+    class _FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def fake_open(_root, _subkey, _res=0, _acc=0):
+        return _FakeKey()
+
+    def fake_create(_root, _subkey):
+        return _FakeKey()
+
+    def fake_query(_key, name):
+        if name not in store:
+            raise FileNotFoundError
+        return (store[name], winreg.REG_SZ)
+
+    def fake_set(_key, name, _res, _typ, val):
+        store[name] = val
+
+    def fake_del(_key, name):
+        if name not in store:
+            raise FileNotFoundError
+        del store[name]
+
+    with patch.object(winreg, "OpenKey", side_effect=fake_open), patch.object(
+        winreg, "CreateKeyEx", side_effect=fake_create
+    ), patch.object(winreg, "QueryValueEx", side_effect=fake_query), patch.object(
+        winreg, "SetValueEx", side_effect=fake_set
+    ), patch.object(winreg, "DeleteValue", side_effect=fake_del):
+        assert is_autostart_enabled() is False
+        cmd = autostart_command()
+        assert "--minimized" in cmd
+        assert set_autostart_enabled(True, command=cmd) is True
+        assert is_autostart_enabled() is True
+        assert set_autostart_enabled(False) is True
+        assert is_autostart_enabled() is False

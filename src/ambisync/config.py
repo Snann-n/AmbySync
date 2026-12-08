@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import winreg
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 POLLING_GHELPER_MODES = frozenset({20, 21, 22, 23, 25, 26, 27})
 DEFAULT_RESTORE_COLOR = (180, 220, 255)
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "AmbiSync"
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +29,10 @@ class SyncSettings:
     black_bar_crop: bool = True
     target_fps: int = 45
     monitor_index: int = 0
+    asus_enabled: bool = True
+    ronin_enabled: bool = True
+    asus_brightness: float = 1.0
+    ronin_brightness: float = 1.0
 
 
 PRESETS: dict[str, SyncSettings] = {
@@ -96,6 +104,45 @@ def default_ghelper_config_path() -> Path:
 
 def default_settings_path() -> Path:
     return _appdata_dir() / "AmbiSync" / "settings.json"
+
+
+def default_icon_path() -> Path:
+    return _appdata_dir() / "AmbiSync" / "ambisync.ico"
+
+
+def autostart_command() -> str:
+    """Build quiet `--minimized` launch command using `pythonw.exe` when available."""
+    exe = Path(sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    runner = pythonw if pythonw.exists() else exe
+    return f'"{runner}" -m ambisync --minimized'
+
+
+def is_autostart_enabled() -> bool:
+    """Check whether AmbiSync has a Windows CurrentVersion\\Run entry."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_autostart_enabled(enabled: bool, command: str | None = None) -> bool:
+    """Register or remove AmbiSync under HKCU CurrentVersion\\Run."""
+    try:
+        if enabled:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH) as key:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command or autostart_command())
+        else:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
 
 
 def _unpack_argb(value: object, fallback: tuple[int, int, int]) -> tuple[int, int, int]:

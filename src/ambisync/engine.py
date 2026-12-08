@@ -36,6 +36,7 @@ class _DeviceSlot:
         connect_fn: Callable[[], bool],
         is_connected_fn: Callable[[], bool],
         restore_fn: Callable[[], None],
+        initial_enabled: bool = True,
     ) -> None:
         self.name = name
         self._send_fn = send_fn
@@ -45,6 +46,7 @@ class _DeviceSlot:
         self._cond = threading.Condition()
         self._latest: np.ndarray | None = None
         self._paused = False
+        self._enabled = initial_enabled
         self._stopping = False
         self._pause_done = threading.Event()
         self._thread: threading.Thread | None = None
@@ -61,7 +63,7 @@ class _DeviceSlot:
 
     def publish(self, frame: np.ndarray) -> None:
         with self._cond:
-            if self._paused or self._stopping:
+            if self._paused or (not self._enabled) or self._stopping:
                 return
             self._latest = frame
             self._cond.notify()
@@ -72,6 +74,13 @@ class _DeviceSlot:
             if paused:
                 self._latest = None
                 self._pause_done.clear()
+            self._cond.notify()
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._cond:
+            self._enabled = enabled
+            if not enabled:
+                self._latest = None
             self._cond.notify()
 
     def wait_paused(self, timeout: float = 2.0) -> None:
@@ -98,18 +107,26 @@ class _DeviceSlot:
                 pass
 
     def _run(self) -> None:
-        try:
-            ok = self._connect_fn()
-            _log.info("HID slot %s initial connect=%s", self.name, ok)
-        except Exception as exc:
-            _log.warning("HID slot %s connect error: %r", self.name, exc)
-        was_paused = False
+        was_inactive = False
+        with self._cond:
+            initially_inactive = self._paused or (not self._enabled)
+        if not initially_inactive:
+            try:
+                ok = self._connect_fn()
+                _log.info("HID slot %s initial connect=%s", self.name, ok)
+            except Exception as exc:
+                _log.warning("HID slot %s connect error: %r", self.name, exc)
+        else:
+            was_inactive = True
+            self._pause_done.set()
+
         while True:
             with self._cond:
                 while not self._stopping:
-                    if self._paused:
-                        if not was_paused:
-                            was_paused = True
+                    inactive = self._paused or (not self._enabled)
+                    if inactive:
+                        if not was_inactive:
+                            was_inactive = True
                             self._cond.release()
                             try:
                                 self._restore_fn()
@@ -122,8 +139,9 @@ class _DeviceSlot:
                         self._cond.wait(timeout=0.1)
                         continue
 
-                    if was_paused:
-                        was_paused = False
+                    if was_inactive:
+                        was_inactive = False
+                        self._last_retry_ts = 0.0
                         self._cond.release()
                         try:
                             self._connect_fn()
@@ -136,7 +154,7 @@ class _DeviceSlot:
                     if self._latest is not None:
                         break
                     self._cond.wait(timeout=0.2)
-                    if not self._stopping and not self._paused and not self._is_connected_fn():
+                    if not self._stopping and not (self._paused or (not self._enabled)) and not self._is_connected_fn():
                         break
 
                 if self._stopping:
@@ -204,6 +222,7 @@ class AmbiSyncEngine:
             connect_fn=self._asus.connect,
             is_connected_fn=lambda: self._asus.is_connected,
             restore_fn=lambda: self._asus.restore_and_close(self._ghelper),
+            initial_enabled=settings.asus_enabled,
         )
         self._ronin_slot = _DeviceSlot(
             name="ronin",
@@ -211,6 +230,7 @@ class AmbiSyncEngine:
             connect_fn=self._ronin.connect,
             is_connected_fn=lambda: self._ronin.is_connected,
             restore_fn=self._ronin.restore_and_close,
+            initial_enabled=settings.ronin_enabled,
         )
 
         self._fps = 0.0
@@ -262,6 +282,8 @@ class AmbiSyncEngine:
                 self._pending_monitor = settings.monitor_index
                 self._pending_reset = True
             self._settings = settings
+        self._asus_slot.set_enabled(settings.asus_enabled)
+        self._ronin_slot.set_enabled(settings.ronin_enabled)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -309,6 +331,13 @@ class AmbiSyncEngine:
         if reset:
             self._pipeline.reset()
 
+    @staticmethod
+    def _scale_trim(arr: np.ndarray, trim: float) -> np.ndarray:
+        t = max(0.0, min(1.0, float(trim)))
+        if t >= 0.999:
+            return arr
+        return np.clip(np.rint(arr.astype(np.float32) * t), 0, 255).astype(np.uint8)
+
     def _capture_loop(self) -> None:
         ema_fps = 0.0
         last_tick = time.perf_counter()
@@ -320,17 +349,19 @@ class AmbiSyncEngine:
         except Exception:
             pass
         logged_first_frame = False
+        none_streak = 0
         try:
             while not self._stop_event.is_set():
+                loop_start = time.perf_counter()
                 self._apply_pending_capture_ops()
                 with self._lock:
                     settings = self._settings
-                    self._backend_name = getattr(self._capturer, "backend_name", "DXGI") if self._capturer else "init"
                 interval = 1.0 / max(5, min(90, settings.target_fps))
 
                 if self._pause_event.is_set():
                     time.sleep(0.05)
                     last_tick = time.perf_counter()
+                    none_streak = 0
                     continue
 
                 frame = None
@@ -343,13 +374,17 @@ class AmbiSyncEngine:
                         except Exception:
                             pass
 
+                backend = getattr(self._capturer, "backend_name", "DXGI") if self._capturer else "init"
                 if frame is not None:
+                    none_streak = 0
                     if not logged_first_frame:
                         logged_first_frame = True
-                        _log.info("First frame captured via %s: shape=%s mean=%.1f", self._backend_name, frame.shape, float(frame.mean()))
+                        _log.info("First frame captured via %s: shape=%s mean=%.1f", backend, frame.shape, float(frame.mean()))
                     res = self._pipeline.process(frame, settings)
-                    self._asus_slot.publish(res.asus_zones)
-                    self._ronin_slot.publish(res.ronin_grid)
+                    asus_out = self._scale_trim(res.asus_zones, settings.asus_brightness)
+                    ronin_out = self._scale_trim(res.ronin_grid, settings.ronin_brightness)
+                    self._asus_slot.publish(asus_out)
+                    self._ronin_slot.publish(ronin_out)
 
                     now = time.perf_counter()
                     dt = max(1e-4, now - last_tick)
@@ -357,12 +392,21 @@ class AmbiSyncEngine:
                     inst = 1.0 / dt
                     ema_fps = inst if ema_fps == 0.0 else (0.85 * ema_fps + 0.15 * inst)
                     with self._lock:
+                        self._backend_name = backend
                         self._fps = round(ema_fps, 1)
                         self._sustained_black = res.is_sustained_black
-                        self._preview_grid = res.ronin_grid
-                        self._preview_asus = res.asus_zones
+                        self._preview_grid = ronin_out
+                        self._preview_asus = asus_out
+                else:
+                    none_streak += 1
+                    with self._lock:
+                        self._backend_name = backend
+                    if none_streak >= 4:
+                        time.sleep(min(0.25, 0.05 * min(none_streak, 5)))
+                        continue
 
-                time.sleep(interval * 0.8)
+                elapsed = time.perf_counter() - loop_start
+                time.sleep(max(0.002, interval - elapsed))
         finally:
             if self._capturer is not None:
                 try:

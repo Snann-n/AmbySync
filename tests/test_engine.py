@@ -185,3 +185,51 @@ def test_engine_monitor_switch_and_partial_disconnect_reconnect():
     time.sleep(0.1)
     assert asus.is_connected is True
     engine.stop()
+
+
+def test_engine_per_device_toggles_brightness_trims_and_backend_refresh():
+    frame = np.full((36, 64, 3), [200, 100, 50], dtype=np.uint8)
+
+    class _FailoverCap:
+        def __init__(self, _idx):
+            self.backend_name = "DXGI"
+
+        def grab(self):
+            self.backend_name = "GDI"
+            return frame
+
+        def reinit(self):
+            pass
+
+        def close(self):
+            pass
+
+    asus = _FakeAsus()
+    ronin = _FakeRonin()
+    settings = replace(PRESETS["Anime"], asus_brightness=0.5, ronin_brightness=0.5, ronin_enabled=False)
+    engine = AmbiSyncEngine(
+        settings=settings,
+        capturer_factory=_FailoverCap,
+        asus_driver=asus,
+        ronin_driver=ronin,
+        ghelper_state=GHelperState(aura_mode=24),
+    )
+    engine.start()
+    time.sleep(0.18)
+    tel = engine.get_telemetry()
+    assert tel.capture_backend == "GDI"
+    assert tel.asus_connected is True
+    assert tel.ronin_connected is False
+    assert len(asus.frames) >= 1
+    assert len(ronin.frames) == 0
+
+    # Re-enable Ronin while running and verify it connects and receives trimmed frames
+    asus_peak_trimmed = int(asus.frames[-1].max())
+    engine.update_settings(replace(settings, ronin_enabled=True, asus_brightness=1.0))
+    time.sleep(0.22)
+    assert engine.get_telemetry().ronin_connected is True
+    assert len(ronin.frames) >= 1
+    assert int(asus.frames[-1].max()) > asus_peak_trimmed
+    assert int(ronin.frames[-1].max()) < int(asus.frames[-1].max())
+
+    engine.stop()

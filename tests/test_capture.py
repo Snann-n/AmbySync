@@ -25,10 +25,16 @@ def test_screen_capturer_passes_device_and_output_idx():
         "Device[1] Output[0]: Res:(2560, 1440) Rot:0 Primary:False\n"
     )
     calls = []
+    # Return BGRA 4-channel frame (B=10, G=20, R=30, A=255) to verify cv2-free conversion
+    bgra = np.zeros((108, 192, 4), dtype=np.uint8)
+    bgra[:, :, 0] = 10
+    bgra[:, :, 1] = 20
+    bgra[:, :, 2] = 30
+    bgra[:, :, 3] = 255
 
     class _FakeCam:
         def grab(self):
-            return np.zeros((10, 10, 3), dtype=np.uint8)
+            return bgra
 
         def release(self):
             pass
@@ -42,7 +48,10 @@ def test_screen_capturer_passes_device_and_output_idx():
     ):
         cap = capture.ScreenCapturer(monitor_index=1)
         assert cap.backend_name == "DXGI"
-        assert calls == [{"device_idx": 1, "output_idx": 0, "output_color": "RGB"}]
+        assert calls == [{"device_idx": 1, "output_idx": 0, "output_color": "BGRA"}]
+        rgb = cap.grab()
+        assert rgb is not None and rgb.ndim == 3 and rgb.shape[2] == 3
+        assert tuple(rgb[0, 0]) == (30, 20, 10)
         cap.close()
 
 

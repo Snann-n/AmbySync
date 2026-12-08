@@ -156,7 +156,7 @@ class EvoFoxRoninDriver:
     def __init__(
         self,
         opener: Callable[[], _RoninTransport | None] | None = None,
-        min_interval_s: float = 0.033,
+        min_interval_s: float = 0.045,
         keepalive_interval_s: float = 0.12,
         delta_threshold: int = 6,
         clock: Callable[[], float] | None = None,

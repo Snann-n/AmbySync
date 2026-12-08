@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 import logging
 import re
+import threading
 import time
 
 import dxcam
@@ -111,48 +112,98 @@ def _get_monitor_rect(monitor_index: int) -> tuple[int, int, int, int]:
     return (0, 0, max(1, _user32.GetSystemMetrics(0)), max(1, _user32.GetSystemMetrics(1)))
 
 
+class _GdiBufferCache:
+    """Reuses GDI compatible DC, bitmap, and DIBits buffer across frames."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hdc_mem: wintypes.HDC | None = None
+        self._hbmp: wintypes.HBITMAP | None = None
+        self._old_obj: wintypes.HGDIOBJ | None = None
+        self._buf: ctypes.Array | None = None
+        self._size: tuple[int, int] | None = None
+
+    def _release_locked(self) -> None:
+        if self._hdc_mem and self._old_obj:
+            _gdi32.SelectObject(self._hdc_mem, self._old_obj)
+            self._old_obj = None
+        if self._hbmp:
+            _gdi32.DeleteObject(self._hbmp)
+            self._hbmp = None
+        if self._hdc_mem:
+            _gdi32.DeleteDC(self._hdc_mem)
+            self._hdc_mem = None
+        self._buf = None
+        self._size = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._release_locked()
+
+    def grab(self, monitor_index: int = 0, out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
+        sx, sy, w_scr, h_scr = _get_monitor_rect(monitor_index)
+        if w_scr <= 0 or h_scr <= 0:
+            return None
+        with self._lock:
+            hdc_scr = _user32.GetDC(0)
+            if not hdc_scr:
+                return None
+            try:
+                if self._size != (out_w, out_h) or not self._hdc_mem or not self._hbmp:
+                    self._release_locked()
+                    hdc_mem = _gdi32.CreateCompatibleDC(hdc_scr)
+                    if not hdc_mem:
+                        return None
+                    hbmp = _gdi32.CreateCompatibleBitmap(hdc_scr, out_w, out_h)
+                    if not hbmp:
+                        _gdi32.DeleteDC(hdc_mem)
+                        return None
+                    self._old_obj = _gdi32.SelectObject(hdc_mem, hbmp)
+                    _gdi32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR
+                    self._hdc_mem = hdc_mem
+                    self._hbmp = hbmp
+                    self._buf = (ctypes.c_ubyte * (out_w * out_h * 3))()
+                    self._size = (out_w, out_h)
+
+                ok = _gdi32.StretchBlt(
+                    self._hdc_mem, 0, 0, out_w, out_h, hdc_scr, sx, sy, w_scr, h_scr, 0x00CC0020
+                )
+                if not ok:
+                    self._release_locked()
+                    return None
+
+                bmi = _BITMAPINFOHEADER()
+                bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                bmi.biWidth = out_w
+                bmi.biHeight = -out_h
+                bmi.biPlanes = 1
+                bmi.biBitCount = 24
+                if _gdi32.GetDIBits(self._hdc_mem, self._hbmp, 0, out_h, self._buf, ctypes.byref(bmi), 0) == 0:
+                    self._release_locked()
+                    return None
+                arr = np.frombuffer(self._buf, dtype=np.uint8).reshape((out_h, out_w, 3))
+                return arr[:, :, ::-1].copy()
+            finally:
+                _user32.ReleaseDC(0, hdc_scr)
+
+
+_gdi_cache = _GdiBufferCache()
+
+
 def _gdi_grab_rgb(monitor_index: int = 0, out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
-    """Capture target monitor downscaled to `out_w x out_h` RGB via GDI StretchBlt."""
-    sx, sy, w_scr, h_scr = _get_monitor_rect(monitor_index)
-    if w_scr <= 0 or h_scr <= 0:
+    """Capture target monitor downscaled to `out_w x out_h` RGB via cached GDI StretchBlt."""
+    return _gdi_cache.grab(monitor_index=monitor_index, out_w=out_w, out_h=out_h)
+
+
+def _dxgi_bgra_to_small_rgb(frame: np.ndarray | None, out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
+    """Convert BGRA DXGI frame to downsampled RGB without requiring OpenCV (`cv2`)."""
+    if frame is None:
         return None
-    hdc_scr = _user32.GetDC(0)
-    if not hdc_scr:
-        return None
-    hdc_mem = None
-    hbmp = None
-    old = None
-    try:
-        hdc_mem = _gdi32.CreateCompatibleDC(hdc_scr)
-        if not hdc_mem:
-            return None
-        hbmp = _gdi32.CreateCompatibleBitmap(hdc_scr, out_w, out_h)
-        if not hbmp:
-            return None
-        old = _gdi32.SelectObject(hdc_mem, hbmp)
-        _gdi32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR
-        ok = _gdi32.StretchBlt(hdc_mem, 0, 0, out_w, out_h, hdc_scr, sx, sy, w_scr, h_scr, 0x00CC0020)
-        if not ok:
-            return None
-        bmi = _BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-        bmi.biWidth = out_w
-        bmi.biHeight = -out_h
-        bmi.biPlanes = 1
-        bmi.biBitCount = 24
-        buf = (ctypes.c_ubyte * (out_w * out_h * 3))()
-        if _gdi32.GetDIBits(hdc_mem, hbmp, 0, out_h, buf, ctypes.byref(bmi), 0) == 0:
-            return None
-        arr = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3))
-        return arr[:, :, ::-1].copy()
-    finally:
-        if hdc_mem and old:
-            _gdi32.SelectObject(hdc_mem, old)
-        if hbmp:
-            _gdi32.DeleteObject(hbmp)
-        if hdc_mem:
-            _gdi32.DeleteDC(hdc_mem)
-        _user32.ReleaseDC(0, hdc_scr)
+    if frame.ndim == 3 and frame.shape[2] == 4:
+        step_y = max(1, frame.shape[0] // out_h)
+        step_x = max(1, frame.shape[1] // out_w)
+        return np.ascontiguousarray(frame[::step_y, ::step_x, 2::-1])
+    return frame
 
 
 class ScreenCapturer:
@@ -178,7 +229,8 @@ class ScreenCapturer:
         idx = min(max(0, self.monitor_index), len(targets) - 1)
         _, dev_idx, out_idx = targets[idx]
         try:
-            self._cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color="RGB")
+            # output_color="BGRA" avoids dxcam importing missing optional cv2 dependency.
+            self._cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color="BGRA")
             self.backend_name = "DXGI"
             _log.info("Capture backend ready: DXGI (device=%s output=%s)", dev_idx, out_idx)
         except Exception as exc:
@@ -192,7 +244,7 @@ class ScreenCapturer:
             try:
                 frame = self._cam.grab()
                 self._dxgi_failures = 0
-                return frame
+                return _dxgi_bgra_to_small_rgb(frame)
             except Exception as exc:
                 self._dxgi_failures += 1
                 _log.warning("DXGI grab failed #%d (%r)", self._dxgi_failures, exc)
@@ -219,3 +271,4 @@ class ScreenCapturer:
             except Exception:
                 pass
             self._cam = None
+        _gdi_cache.close()

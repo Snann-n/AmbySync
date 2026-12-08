@@ -108,6 +108,8 @@ _kernel32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
 _kernel32.ReadFile.restype = wintypes.BOOL
 _kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
 _kernel32.CreateEventW.restype = wintypes.HANDLE
+_kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+_kernel32.ResetEvent.restype = wintypes.BOOL
 _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 _kernel32.WaitForSingleObject.restype = wintypes.DWORD
 _kernel32.GetOverlappedResult.argtypes = [wintypes.HANDLE, ctypes.POINTER(_OVERLAPPED), ctypes.POINTER(wintypes.DWORD), wintypes.BOOL]
@@ -224,6 +226,8 @@ class HidHandle:
     def __init__(self, path: str) -> None:
         self.path = path
         self._handle: int | None = None
+        self._write_event: int | None = None
+        self._read_event: int | None = None
 
     def open(self) -> bool:
         if self._handle is not None:
@@ -246,6 +250,21 @@ class HidHandle:
         if self._handle is not None:
             _kernel32.CloseHandle(self._handle)
             self._handle = None
+        for attr in ("_write_event", "_read_event"):
+            ev = getattr(self, attr)
+            if ev:
+                _kernel32.CloseHandle(ev)
+                setattr(self, attr, None)
+
+    def _ensure_event(self, attr: str) -> int | None:
+        ev = getattr(self, attr)
+        if not ev:
+            ev = _kernel32.CreateEventW(None, True, False, None)
+            if not ev:
+                return None
+            setattr(self, attr, ev)
+        _kernel32.ResetEvent(ev)
+        return ev
 
     def set_feature(self, data: bytes) -> bool:
         if self._handle is None:
@@ -256,54 +275,48 @@ class HidHandle:
     def write_report(self, data: bytes, timeout_ms: int = 500) -> bool:
         if self._handle is None:
             return False
-        ev = _kernel32.CreateEventW(None, True, False, None)
+        ev = self._ensure_event("_write_event")
         if not ev:
             return False
-        try:
-            ov = _OVERLAPPED()
-            ov.hEvent = ev
-            written = wintypes.DWORD(0)
-            arr = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
-            ok = _kernel32.WriteFile(self._handle, arr, len(data), ctypes.byref(written), ctypes.byref(ov))
-            if not ok:
-                if ctypes.get_last_error() != _ERROR_IO_PENDING:
-                    return False
-                wait = _kernel32.WaitForSingleObject(ev, timeout_ms)
-                if wait != _WAIT_OBJECT_0:
-                    _kernel32.CancelIoEx(self._handle, ctypes.byref(ov))
-                    _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(written), True)
-                    return False
-                if not _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(written), False):
-                    return False
-            return written.value == len(data)
-        finally:
-            _kernel32.CloseHandle(ev)
+        ov = _OVERLAPPED()
+        ov.hEvent = ev
+        written = wintypes.DWORD(0)
+        arr = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        ok = _kernel32.WriteFile(self._handle, arr, len(data), ctypes.byref(written), ctypes.byref(ov))
+        if not ok:
+            if ctypes.get_last_error() != _ERROR_IO_PENDING:
+                return False
+            wait = _kernel32.WaitForSingleObject(ev, timeout_ms)
+            if wait != _WAIT_OBJECT_0:
+                _kernel32.CancelIoEx(self._handle, ctypes.byref(ov))
+                _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(written), True)
+                return False
+            if not _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(written), False):
+                return False
+        return written.value == len(data)
 
     def read_report(self, size: int = 64, timeout_ms: int = 500) -> bytes | None:
         if self._handle is None:
             return None
-        ev = _kernel32.CreateEventW(None, True, False, None)
+        ev = self._ensure_event("_read_event")
         if not ev:
             return None
-        try:
-            ov = _OVERLAPPED()
-            ov.hEvent = ev
-            read_len = wintypes.DWORD(0)
-            buf = (ctypes.c_ubyte * size)()
-            ok = _kernel32.ReadFile(self._handle, buf, size, ctypes.byref(read_len), ctypes.byref(ov))
-            if not ok:
-                if ctypes.get_last_error() != _ERROR_IO_PENDING:
-                    return None
-                wait = _kernel32.WaitForSingleObject(ev, timeout_ms)
-                if wait != _WAIT_OBJECT_0:
-                    _kernel32.CancelIoEx(self._handle, ctypes.byref(ov))
-                    _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_len), True)
-                    return None
-                if not _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_len), False):
-                    return None
-            return bytes(buf[: read_len.value])
-        finally:
-            _kernel32.CloseHandle(ev)
+        ov = _OVERLAPPED()
+        ov.hEvent = ev
+        read_len = wintypes.DWORD(0)
+        buf = (ctypes.c_ubyte * size)()
+        ok = _kernel32.ReadFile(self._handle, buf, size, ctypes.byref(read_len), ctypes.byref(ov))
+        if not ok:
+            if ctypes.get_last_error() != _ERROR_IO_PENDING:
+                return None
+            wait = _kernel32.WaitForSingleObject(ev, timeout_ms)
+            if wait != _WAIT_OBJECT_0:
+                _kernel32.CancelIoEx(self._handle, ctypes.byref(ov))
+                _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_len), True)
+                return None
+            if not _kernel32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_len), False):
+                return None
+        return bytes(buf[: read_len.value])
 
 
 def open_first_hid(vid: int, pid: int, usage_page: int, usage: int) -> HidHandle | None:
