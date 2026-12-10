@@ -1,7 +1,7 @@
 from pathlib import Path
 from unittest.mock import patch
 
-from ambisync.config import PRESETS, GHelperState, SyncSettings
+from ambisync.config import PRESETS, SyncSettings
 from ambisync.discovery import DetectedDevice
 from ambisync.ui import AmbiSyncApp, KeyTestTracker, create_tray_icon_image, ensure_app_icon
 

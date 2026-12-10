@@ -35,6 +35,7 @@ class SyncSettings:
     asus_brightness: float = 1.0
     ronin_brightness: float = 1.0
     openrgb_brightness: float = 1.0
+    pause_on_lock: bool = True
 
 
 PRESETS: dict[str, SyncSettings] = {

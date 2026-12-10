@@ -1,5 +1,5 @@
-from dataclasses import replace
 import time
+from dataclasses import replace
 
 import numpy as np
 
@@ -268,3 +268,33 @@ def test_engine_openrgb_universal_slot_and_discovery_banner():
     assert len(orgb.frames) >= 1
     engine.stop()
     assert orgb.restore_count == 1
+
+
+def test_engine_system_lock_unlock_respects_manual_pause():
+    frame = np.full((36, 64, 3), [80, 120, 200], dtype=np.uint8)
+    cap = _FakeCapturer([frame])
+    asus = _FakeAsus()
+    ronin = _FakeRonin()
+    engine = AmbiSyncEngine(
+        settings=replace(PRESETS["Anime"], pause_on_lock=True),
+        capturer_factory=lambda _i: cap,
+        asus_driver=asus,
+        ronin_driver=ronin,
+        ghelper_state=GHelperState(aura_mode=24),
+    )
+    engine.start()
+    time.sleep(0.12)
+
+    # Lock pauses and restores; unlock resumes
+    engine.on_system_lock()
+    assert engine.is_paused is True
+    engine.on_system_unlock()
+    assert engine.is_paused is False
+
+    # Manual pause must NOT be overridden by subsequent unlock event
+    engine.pause()
+    engine.on_system_lock()
+    engine.on_system_unlock()
+    assert engine.is_paused is True
+
+    engine.stop()

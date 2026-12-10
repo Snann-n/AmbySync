@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import ctypes
-from ctypes import wintypes
+import json
 import logging
 import os
-from pathlib import Path
 import shutil
 import socket
 import subprocess
 import time
+from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
 
 from ambisync.hid_win32 import HidDeviceInfo, enumerate_hid_devices
 
@@ -133,6 +134,66 @@ class DiscoverySnapshot:
     summary: str
     conflicts: tuple[str, ...] = ()
     wireless_notice: str = ""
+    openrgb_overlap_detectors: tuple[str, ...] = ()
+
+
+def default_openrgb_config_path() -> Path:
+    return Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "OpenRGB" / "OpenRGB.json"
+
+
+def _matching_detector_keys(detectors: dict[str, object], asus_native: bool, evision_native: bool) -> list[str]:
+    matches: list[str] = []
+    for key, val in detectors.items():
+        if val is not True:
+            continue
+        low = key.lower()
+        if asus_native and ("asus aura" in low or "asus rog" in low) or evision_native and ("evision" in low or "redragon" in low or "ronin" in low):
+            matches.append(key)
+    return matches
+
+
+def detect_openrgb_detector_overlap(
+    openrgb_config_path: Path | None = None,
+    asus_native: bool = False,
+    evision_native: bool = False,
+) -> tuple[str, ...]:
+    """Check if OpenRGB's config has ASUS/EVision detectors enabled alongside native drivers."""
+    if not (asus_native or evision_native):
+        return ()
+    cfg = openrgb_config_path or default_openrgb_config_path()
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        detectors = data.get("Detectors") if isinstance(data, dict) else None
+        if isinstance(detectors, dict):
+            return tuple(_matching_detector_keys(detectors, asus_native, evision_native))
+    except (OSError, json.JSONDecodeError):
+        pass
+    return ()
+
+
+def disable_openrgb_native_detectors(
+    openrgb_config_path: Path | None = None,
+    asus_native: bool = False,
+    evision_native: bool = False,
+) -> bool:
+    """Safely turn off conflicting ASUS/EVision detectors in OpenRGB.json."""
+    cfg = openrgb_config_path or default_openrgb_config_path()
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("Detectors"), dict):
+        return False
+    keys = _matching_detector_keys(data["Detectors"], asus_native, evision_native)
+    if not keys:
+        return True
+    for k in keys:
+        data["Detectors"][k] = False
+    try:
+        cfg.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        return True
+    except OSError:
+        return False
 
 
 def is_asus_aura_interface(dev: HidDeviceInfo) -> bool:
@@ -351,7 +412,14 @@ def discover_hardware(openrgb_device_names: tuple[str, ...] = ()) -> DiscoverySn
         else ""
     )
 
-    has_native = any(d.kind in ("asus_aura", "evision_v2") for d in devices)
+    has_native_asus = any(d.kind == "asus_aura" for d in devices)
+    has_native_evision = any(d.kind == "evision_v2" for d in devices)
+    has_native = has_native_asus or has_native_evision
+    overlap = (
+        detect_openrgb_detector_overlap(asus_native=has_native_asus, evision_native=has_native_evision)
+        if (installed or running)
+        else ()
+    )
     needs_setup = (not running) and (any(d.needs_driver for d in devices) or (not has_native))
     if devices:
         summary = ", ".join(d.name for d in devices[:3])
@@ -368,4 +436,5 @@ def discover_hardware(openrgb_device_names: tuple[str, ...] = ()) -> DiscoverySn
         summary=summary,
         conflicts=conflicts,
         wireless_notice=wireless_notice,
+        openrgb_overlap_detectors=overlap,
     )

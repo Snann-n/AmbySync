@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import logging
 import re
 import threading
 import time
+from ctypes import wintypes
 
 import dxcam
 import numpy as np

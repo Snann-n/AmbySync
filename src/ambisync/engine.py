@@ -11,8 +11,6 @@ from typing import Any, Protocol
 
 import numpy as np
 
-_log = logging.getLogger("ambisync.engine")
-
 from ambisync.capture import ScreenCapturer
 from ambisync.color_engine import ColorPipeline
 from ambisync.config import GHelperState, SyncSettings, read_ghelper_state
@@ -20,6 +18,8 @@ from ambisync.discovery import DetectedDevice, DiscoverySnapshot, discover_hardw
 from ambisync.drivers.asus_aura import AsusAuraDriver
 from ambisync.drivers.evofox_ronin import EvoFoxRoninDriver, RoninHardwareProfile
 from ambisync.drivers.openrgb_driver import OpenRGBDriver
+
+_log = logging.getLogger("ambisync.engine")
 
 
 class _Capturer(Protocol):
@@ -198,6 +198,7 @@ class EngineTelemetry:
     detected_devices: tuple[DetectedDevice, ...] = ()
     conflicts: tuple[str, ...] = ()
     wireless_notice: str = ""
+    openrgb_overlap_detectors: tuple[str, ...] = ()
 
 
 class AmbiSyncEngine:
@@ -265,6 +266,7 @@ class AmbiSyncEngine:
         self._backend_name = "stopped"
         self._preview_grid: np.ndarray | None = None
         self._preview_asus: np.ndarray | None = None
+        self._auto_paused_by_lock = False
         self._discovery = DiscoverySnapshot(
             devices=(), openrgb_installed=False, openrgb_running=False, needs_openrgb_setup=False, summary=""
         )
@@ -310,6 +312,7 @@ class AmbiSyncEngine:
         self._openrgb_slot.wait_paused(timeout=2.0)
 
     def resume(self) -> None:
+        self._auto_paused_by_lock = False
         if not self._pause_event.is_set():
             return
         with self._lock:
@@ -319,6 +322,22 @@ class AmbiSyncEngine:
         self._ronin_slot.set_paused(False)
         self._openrgb_slot.set_paused(False)
         self._pause_event.clear()
+
+    def on_system_lock(self) -> None:
+        """Pause and release hardware cleanly when Windows locks or sleeps."""
+        with self._lock:
+            enabled = self._settings.pause_on_lock
+        if not enabled or self.is_paused:
+            return
+        self._auto_paused_by_lock = True
+        self.pause()
+
+    def on_system_unlock(self) -> None:
+        """Resume automatically on unlock/wake only if paused by system lock."""
+        if not self._auto_paused_by_lock:
+            return
+        self._auto_paused_by_lock = False
+        self.resume()
 
     def update_settings(self, settings: SyncSettings) -> None:
         with self._lock:
@@ -371,6 +390,7 @@ class AmbiSyncEngine:
             detected_devices=disc.devices,
             conflicts=disc.conflicts,
             wireless_notice=disc.wireless_notice,
+            openrgb_overlap_detectors=disc.openrgb_overlap_detectors,
         )
 
     def read_ronin_hardware(self) -> RoninHardwareProfile | None:

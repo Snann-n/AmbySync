@@ -1,4 +1,11 @@
-from ambisync.discovery import classify_hid_devices, detect_conflicting_rgb_apps
+from pathlib import Path
+
+from ambisync.discovery import (
+    classify_hid_devices,
+    detect_conflicting_rgb_apps,
+    detect_openrgb_detector_overlap,
+    disable_openrgb_native_detectors,
+)
 from ambisync.hid_win32 import HidDeviceInfo
 
 
@@ -120,3 +127,30 @@ def test_detect_conflicts_and_evision_wireless_warning():
     assert len(detected) == 1
     assert detected[0].kind == "evision_wireless"
     assert "USB" in detected[0].backend
+
+
+def test_openrgb_detector_overlap_detection_and_disable(tmp_path: Path):
+    import json
+
+    cfg = tmp_path / "OpenRGB.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "Detectors": {
+                    "ASUS Aura Keyboard": True,
+                    "EVision Keyboard": True,
+                    "Razer Chroma": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    overlap = detect_openrgb_detector_overlap(cfg, asus_native=True, evision_native=True)
+    assert set(overlap) == {"ASUS Aura Keyboard", "EVision Keyboard"}
+
+    assert disable_openrgb_native_detectors(cfg, asus_native=True, evision_native=True) is True
+    updated = json.loads(cfg.read_text(encoding="utf-8"))
+    assert updated["Detectors"]["ASUS Aura Keyboard"] is False
+    assert updated["Detectors"]["EVision Keyboard"] is False
+    assert updated["Detectors"]["Razer Chroma"] is True
+    assert detect_openrgb_detector_overlap(cfg, asus_native=True, evision_native=True) == ()

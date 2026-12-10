@@ -1,11 +1,11 @@
 import numpy as np
 
-from ambisync.config import PRESETS, SyncSettings
 from ambisync.color_engine import (
     ColorPipeline,
     detect_content_box,
     grade_colors,
 )
+from ambisync.config import PRESETS, SyncSettings
 
 
 def test_detect_content_box_strips_letterbox_and_pillarbox():

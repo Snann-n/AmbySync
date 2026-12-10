@@ -11,7 +11,6 @@ from ambisync.drivers.evofox_ronin import (
     RONIN_CMD_SET_FUNC,
     RONIN_CMD_START_COMM,
     RONIN_CMD_STOP_COMM,
-    RONIN_MODE_CUSTOM,
     RONIN_REPORT_ID,
     RONIN_RGB_MAX,
     EvoFoxRoninDriver,

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import ctypes
-from ctypes import wintypes
 import struct
+from collections.abc import Callable
+from ctypes import wintypes
 from dataclasses import dataclass
 
 _setupapi = ctypes.WinDLL("setupapi", use_last_error=True)

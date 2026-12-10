@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from ctypes import wintypes
 import logging
-from logging.handlers import RotatingFileHandler
 import os
-from pathlib import Path
 import sys
+from ctypes import wintypes
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from ambisync.ui import AmbiSyncApp
 

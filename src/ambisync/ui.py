@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import atexit
-from dataclasses import dataclass, field, replace
-from pathlib import Path
 import signal
 import threading
 import time
 import tkinter as tk
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import customtkinter as ctk
-from PIL import Image, ImageDraw
 import pystray
+from PIL import Image, ImageDraw
 
 from ambisync.capture import list_monitors
 from ambisync.config import (
@@ -24,8 +24,13 @@ from ambisync.config import (
     save_user_settings,
     set_autostart_enabled,
 )
-from ambisync.discovery import install_openrgb_via_winget, open_openrgb_gui
+from ambisync.discovery import (
+    disable_openrgb_native_detectors,
+    install_openrgb_via_winget,
+    open_openrgb_gui,
+)
 from ambisync.engine import AmbiSyncEngine
+from ambisync.win_events import WinEventMonitor
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -177,6 +182,11 @@ class AmbiSyncApp:
         self._driver_status_msg = ""
         self._drivers_win: ctk.CTkToplevel | None = None
         self._key_tracker = KeyTestTracker()
+        self._win_events = WinEventMonitor(
+            on_lock=self._on_win_lock,
+            on_unlock=self._on_win_unlock,
+            on_hotkey=self._on_win_hotkey,
+        )
         self._build_ui()
         self._fit_window_height()
 
@@ -358,12 +368,22 @@ class AmbiSyncApp:
         self.autostart_var = ctk.BooleanVar(value=is_autostart_enabled())
         self.autostart_sw = ctk.CTkSwitch(
             opts2,
-            text="Start at Windows Login (Tray)",
+            text="Start at Login (Tray)",
             variable=self.autostart_var,
             command=self._on_autostart_toggle,
             progress_color="#0891b2",
         )
         self.autostart_sw.pack(side="left")
+
+        self.pause_lock_var = ctk.BooleanVar(value=self.settings.pause_on_lock)
+        self.pause_lock_sw = ctk.CTkSwitch(
+            opts2,
+            text="Pause on Lock/Sleep",
+            variable=self.pause_lock_var,
+            command=self._on_slider_change,
+            progress_color="#0891b2",
+        )
+        self.pause_lock_sw.pack(side="right")
 
         # Footer controls
         ftr = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -456,6 +476,7 @@ class AmbiSyncApp:
             self.ronin_en_var.set(self.settings.ronin_enabled)
             self.orgb_en_var.set(self.settings.openrgb_enabled)
             self.crop_var.set(self.settings.black_bar_crop)
+            self.pause_lock_var.set(self.settings.pause_on_lock)
             self._update_slider_labels()
         finally:
             self._sliders_updating = False
@@ -473,6 +494,7 @@ class AmbiSyncApp:
             asus_brightness=self.settings.asus_brightness,
             ronin_brightness=self.settings.ronin_brightness,
             openrgb_brightness=self.settings.openrgb_brightness,
+            pause_on_lock=self.settings.pause_on_lock,
         )
         self._sync_widgets_from_settings()
         self.engine.update_settings(self.settings)
@@ -495,6 +517,7 @@ class AmbiSyncApp:
             ronin_enabled=bool(self.ronin_en_var.get()),
             openrgb_enabled=bool(self.orgb_en_var.get()),
             black_bar_crop=bool(self.crop_var.get()),
+            pause_on_lock=bool(self.pause_lock_var.get()),
         )
         self._update_slider_labels()
         self.engine.update_settings(self.settings)
@@ -539,16 +562,54 @@ class AmbiSyncApp:
         self.engine.update_settings(self.settings)
         save_user_settings(self.settings)
 
-    def toggle_pause(self) -> None:
+    def _sync_pause_visuals(self) -> None:
         if self.engine.is_paused:
-            self.engine.resume()
-            self.pause_btn.configure(text="Pause & Restore", fg_color="#0891b2")
-        else:
-            self.engine.pause()
             self.pause_btn.configure(text="Resume Sync", fg_color="#059669")
+        else:
+            self.pause_btn.configure(text="Pause & Restore", fg_color="#0891b2")
         if self._tray is not None:
             self._tray.icon = create_tray_icon_image(paused=self.engine.is_paused)
             self._tray.update_menu()
+
+    def toggle_pause(self) -> None:
+        if self.engine.is_paused:
+            self.engine.resume()
+        else:
+            self.engine.pause()
+        self._sync_pause_visuals()
+
+    def _on_win_lock(self) -> None:
+        if not self._closing:
+            try:
+                self.root.after(0, self._apply_win_lock)
+            except Exception:
+                pass
+
+    def _apply_win_lock(self) -> None:
+        if self._closing:
+            return
+        self.engine.on_system_lock()
+        self._sync_pause_visuals()
+
+    def _on_win_unlock(self) -> None:
+        if not self._closing:
+            try:
+                self.root.after(0, self._apply_win_unlock)
+            except Exception:
+                pass
+
+    def _apply_win_unlock(self) -> None:
+        if self._closing:
+            return
+        self.engine.on_system_unlock()
+        self._sync_pause_visuals()
+
+    def _on_win_hotkey(self) -> None:
+        if not self._closing:
+            try:
+                self.root.after(0, self.toggle_pause)
+            except Exception:
+                pass
 
     def _start_tray(self) -> None:
         def select_preset(name: str):
@@ -656,6 +717,8 @@ class AmbiSyncApp:
             notices.append(f"External keyboard detected ({tel.discovery_summary}) — click Install / Start OpenRGB to sync it.")
         if tel.conflicts:
             notices.append(f"Conflicting RGB app running: {', '.join(tel.conflicts)} — Pause & Release or close it if colors flicker.")
+        if tel.openrgb_overlap_detectors:
+            notices.append("OpenRGB has native ASUS/EVision detectors enabled — open Drivers & Keys to prevent overlap.")
         if tel.ghelper_polling_conflict:
             notices.append("G-Helper Aura is in a polling mode — switch G-Helper to Static/Gradient to stop flicker.")
         if tel.sustained_black and not tel.paused:
@@ -720,14 +783,19 @@ class AmbiSyncApp:
             dev_lines = ["• No native/OpenRGB keyboards detected yet."]
         if tel.conflicts:
             dev_lines.append(f"⚠ Conflicting RGB Software: {', '.join(tel.conflicts)}")
+        if tel.openrgb_overlap_detectors:
+            dev_lines.append(f"⚠ OpenRGB Overlap: {', '.join(tel.openrgb_overlap_detectors)}")
         if tel.wireless_notice:
             dev_lines.append(f"⚠ {tel.wireless_notice}")
-        ctk.CTkLabel(
+        if self._win_events.hotkey_label:
+            dev_lines.append(f"• Global Pause/Resume Hotkey: {self._win_events.hotkey_label}")
+        dev_info_lbl = ctk.CTkLabel(
             card1, text="\n".join(dev_lines), font=("Segoe UI", 11), text_color=_TEXT, justify="left", wraplength=425
-        ).pack(anchor="w", padx=12, pady=(0, 8))
+        )
+        dev_info_lbl.pack(anchor="w", padx=12, pady=(0, 8))
 
         btn_row = ctk.CTkFrame(card1, fg_color="transparent")
-        btn_row.pack(fill="x", padx=12, pady=(0, 10))
+        btn_row.pack(fill="x", padx=12, pady=(0, 6))
         ctk.CTkButton(
             btn_row, text="Install / Start OpenRGB", command=self._on_install_drivers, height=28, width=148, fg_color="#1d4ed8"
         ).pack(side="left", padx=(0, 6))
@@ -745,6 +813,28 @@ class AmbiSyncApp:
             release_btn.configure(text=("Resume Sync" if self.engine.is_paused else "Release to Vendor App"))
         release_btn.configure(command=_toggle_release)
         release_btn.pack(side="right", expand=True, fill="x")
+
+        if tel.openrgb_overlap_detectors:
+            def _fix_overlap() -> None:
+                ok = disable_openrgb_native_detectors(
+                    asus_native=any(d.kind == "asus_aura" for d in tel.detected_devices),
+                    evision_native=any(d.kind == "evision_v2" for d in tel.detected_devices),
+                )
+                if hasattr(self.engine, "refresh_discovery"):
+                    self.engine.refresh_discovery()
+                dev_info_lbl.configure(
+                    text="\n".join(dev_lines) + (
+                        "\n✓ Updated OpenRGB.json (restart OpenRGB to apply)." if ok else "\n✗ Could not update OpenRGB.json."
+                    )
+                )
+            ctk.CTkButton(
+                card1,
+                text="Prevent OpenRGB Duplicate-Owner Overlap",
+                command=_fix_overlap,
+                height=26,
+                fg_color="#7c2d12",
+                hover_color="#9a3412",
+            ).pack(fill="x", padx=12, pady=(0, 10))
 
         # 2) EVision / Ronin On-board Hardware Controls
         card2 = ctk.CTkFrame(win, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
@@ -823,7 +913,7 @@ class AmbiSyncApp:
         ctk.CTkLabel(hdr3, text="LIVE KEY-PRESS & CHATTER TESTER", font=("Segoe UI", 10, "bold"), text_color=_MUTED).pack(side="left")
 
         stats_lbl = ctk.CTkLabel(card3, text="Active: 0  |  Peak Simultaneous: 0  |  Chatter (<25ms): 0", font=("Consolas", 11), text_color=_CYAN)
-        last_lbl = ctk.CTkLabel(card3, text="Click box below and type to detect missed keys or switch bounce.", font=("Consolas", 11), text_color=_TEXT)
+        last_lbl = ctk.CTkLabel(card3, text="Ready — type in the box above to check key latency & switch bounce.", font=("Consolas", 11), text_color=_TEXT)
 
         placeholder = "Click here & type (e.g. 'with worked keyboard') to test keys...\n"
         test_box = ctk.CTkTextbox(card3, height=70, fg_color="#080a0f", border_width=1, border_color=_LINE, font=("Consolas", 11))
@@ -871,6 +961,10 @@ class AmbiSyncApp:
         if self._closing:
             return
         self._closing = True
+        try:
+            self._win_events.stop()
+        except Exception:
+            pass
         if self._drivers_win is not None:
             try:
                 self._drivers_win.destroy()
@@ -897,6 +991,7 @@ class AmbiSyncApp:
 
     def run(self) -> None:
         self.engine.start()
+        self._win_events.start()
         self._start_tray()
         if self._start_minimized:
             self.root.withdraw()

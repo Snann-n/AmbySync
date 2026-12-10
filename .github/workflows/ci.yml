@@ -15,5 +15,6 @@ jobs:
         with:
           python-version: "3.14"
       - run: uv sync --frozen
+      - run: uv run ruff check src tests
       - run: uv run python -m compileall -q src tests
       - run: uv run pytest -v
