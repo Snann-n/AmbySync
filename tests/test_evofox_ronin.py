@@ -232,3 +232,23 @@ def test_ronin_reconnect_and_nak_rejection():
 
     nak_drv = EvoFoxRoninDriver(opener=lambda: _NakHid())
     assert nak_drv.connect() is False
+
+
+def test_ronin_hardware_profile_read_and_apply():
+    fake = _FakeRoninHid()
+    drv = EvoFoxRoninDriver(opener=lambda: fake)
+    prof = drv.read_hardware_profile()
+    assert prof is not None
+    assert prof.light_mode == 6
+    assert prof.lock_win is False
+    assert prof.key_wasd is False
+    assert prof.hit_delay == 0
+
+    ok = drv.apply_hardware_profile(lock_win=True, key_wasd=True, hit_delay=2, report_rate=0, light_mode=6)
+    assert ok is True
+    assert fake.func_block[21] == 1  # lock_win
+    assert fake.func_block[19] == 1  # key_wasd
+    assert fake.func_block[24] == 2  # hit_delay anti-chatter
+    assert fake.func_block[1] == 6   # static light mode
+    cmds = [p[3] for p in fake.written]
+    assert RONIN_CMD_START_COMM in cmds and RONIN_CMD_STOP_COMM in cmds

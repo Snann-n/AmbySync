@@ -34,10 +34,12 @@ Lightweight Windows screen-to-RGB ambilight synchronization for **built-in lapto
    uv run python -m ambisync
    ```
 
-### External Keyboards & Non-ASUS Laptops
-Plug in your keyboard and launch **AmbiSync**:
-- If your laptop or keyboard is natively supported (**ASUS Aura** or **EVision `0x320F`**), it connects automatically with no extra software.
-- If an external RGB keyboard or unsupported laptop brand is detected, click **Install / Start OpenRGB** right in the AmbiSync window to install OpenRGB via `winget` and start its local SDK server (`127.0.0.1:6742`).
+### External Keyboards, Drivers & Vendor Software Compatibility
+Plug in your keyboard and launch **AmbiSync**, or open **Drivers & Keys** in the top bar:
+- **Zero-install native drivers:** **ASUS Aura** (`0x0B05`) and **EVision V2 (`0x320F`)** keyboards connect automatically.
+- **Universal external keyboards & non-ASUS laptops:** Click **Install / Start OpenRGB** to install OpenRGB via `winget` and start its SDK server (`127.0.0.1:6742`), or click **Open OpenRGB UI** to adjust custom zone counts.
+- **Use your keyboard with its OEM driver/configurator cleanly:** Click **Release to Vendor App** (or **Pause & Restore**) to restore lighting and close HID handles cleanly so Logitech G HUB, Razer Synapse, Corsair iCUE, Armoury Crate, or EvoFox configurators work without conflicts. Conflicting RGB background apps and Bluetooth/wireless read-only modes are flagged automatically.
+- **On-board EVision controls & Live Key/Chatter Tester:** Adjust Win-Key Lock, WASD/Arrow swap, hardware Anti-Chatter Debounce (`0–4`), reset onboard lighting, and test key hold time, simultaneous NKRO depth, and switch chatter (`<25 ms`) live.
 
 ## Tips for Browser Streaming (Netflix / Crunchyroll / Anime Sites)
 If the preview shows **Sustained Black / DRM**, disable **Graphics / Hardware Acceleration** in your browser settings so HDCP DRM video frames become visible to screen capture.

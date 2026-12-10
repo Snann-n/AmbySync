@@ -16,9 +16,9 @@ _log = logging.getLogger("ambisync.engine")
 from ambisync.capture import ScreenCapturer
 from ambisync.color_engine import ColorPipeline
 from ambisync.config import GHelperState, SyncSettings, read_ghelper_state
-from ambisync.discovery import DiscoverySnapshot, discover_hardware, launch_openrgb_server
+from ambisync.discovery import DetectedDevice, DiscoverySnapshot, discover_hardware, launch_openrgb_server
 from ambisync.drivers.asus_aura import AsusAuraDriver
-from ambisync.drivers.evofox_ronin import EvoFoxRoninDriver
+from ambisync.drivers.evofox_ronin import EvoFoxRoninDriver, RoninHardwareProfile
 from ambisync.drivers.openrgb_driver import OpenRGBDriver
 
 
@@ -52,7 +52,7 @@ class _DeviceSlot:
         self._stopping = False
         self._pause_done = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_retry_ts = 0.0
+        self._last_retry_ts = -10.0
 
     def start(self) -> None:
         if self._thread is not None:
@@ -195,6 +195,9 @@ class EngineTelemetry:
     needs_openrgb_setup: bool = False
     openrgb_installed: bool = False
     discovery_summary: str = ""
+    detected_devices: tuple[DetectedDevice, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    wireless_notice: str = ""
 
 
 class AmbiSyncEngine:
@@ -365,7 +368,54 @@ class AmbiSyncEngine:
             needs_openrgb_setup=disc.needs_openrgb_setup,
             openrgb_installed=disc.openrgb_installed,
             discovery_summary=disc.summary,
+            detected_devices=disc.devices,
+            conflicts=disc.conflicts,
+            wireless_notice=disc.wireless_notice,
         )
+
+    def read_ronin_hardware(self) -> RoninHardwareProfile | None:
+        """Safely pause Ronin stream if needed to read onboard hardware settings."""
+        was_paused = self.is_paused
+        if not was_paused and self._settings.ronin_enabled:
+            self._ronin_slot.set_paused(True)
+            self._ronin_slot.wait_paused(timeout=2.0)
+        try:
+            fn = getattr(self._ronin, "read_hardware_profile", None)
+            return fn() if fn is not None else None
+        finally:
+            if not was_paused and self._settings.ronin_enabled:
+                self._ronin_slot.set_paused(False)
+
+    def apply_ronin_hardware(
+        self,
+        *,
+        lock_win: bool | None = None,
+        key_wasd: bool | None = None,
+        hit_delay: int | None = None,
+        report_rate: int | None = None,
+        light_mode: int | None = None,
+    ) -> bool:
+        """Safely pause Ronin stream, update onboard settings (`0x01/0x06/0x02`), and resume."""
+        was_paused = self.is_paused
+        if not was_paused and self._settings.ronin_enabled:
+            self._ronin_slot.set_paused(True)
+            self._ronin_slot.wait_paused(timeout=2.0)
+        try:
+            fn = getattr(self._ronin, "apply_hardware_profile", None)
+            if fn is None:
+                return False
+            return bool(
+                fn(
+                    lock_win=lock_win,
+                    key_wasd=key_wasd,
+                    hit_delay=hit_delay,
+                    report_rate=report_rate,
+                    light_mode=light_mode,
+                )
+            )
+        finally:
+            if not was_paused and self._settings.ronin_enabled:
+                self._ronin_slot.set_paused(False)
 
     def refresh_discovery(self) -> DiscoverySnapshot:
         """Scan connected USB HID devices and OpenRGB server availability."""

@@ -84,15 +84,19 @@ class OpenRGBDriver:
         client_factory: Callable[[], Any | None] | None = None,
         skip_device_fn: Callable[[str], bool] | None = None,
         min_interval_s: float = 0.045,
+        keepalive_interval_s: float = 0.5,
         delta_threshold: int = 6,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._client_factory = client_factory or _default_openrgb_client
         self._skip_device_fn = skip_device_fn
+        self._clock = clock or time.monotonic
         self._client: Any | None = None
         self._bound: list[_BoundOpenRGBDevice] = []
         self._last_grid: np.ndarray | None = None
         self._last_write_ts: float = 0.0
         self._min_interval_s = min_interval_s
+        self._keepalive_interval_s = keepalive_interval_s
         self._delta_threshold = delta_threshold
 
     @property
@@ -142,14 +146,15 @@ class OpenRGBDriver:
         return True
 
     def send_grid(self, grid_6x14: np.ndarray) -> bool:
-        """Push spatial colour grid to all bound OpenRGB devices."""
+        """Push spatial colour grid to all bound OpenRGB devices with keepalive resend."""
         if not self.is_connected:
             return False
-        now = time.monotonic()
+        now = self._clock()
         if self._last_grid is not None and (now - self._last_write_ts) < self._min_interval_s:
             return True
         if self._last_grid is not None:
-            if int(np.abs(grid_6x14.astype(np.int16) - self._last_grid.astype(np.int16)).max()) < self._delta_threshold:
+            delta = int(np.abs(grid_6x14.astype(np.int16) - self._last_grid.astype(np.int16)).max())
+            if delta < self._delta_threshold and (now - self._last_write_ts) < self._keepalive_interval_s:
                 return True
 
         try:

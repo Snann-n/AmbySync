@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
@@ -67,6 +68,20 @@ _MOD_BIT_TO_USAGE = (
     (0x01, 224), (0x02, 225), (0x04, 226), (0x08, 227),
     (0x10, 228), (0x20, 229), (0x40, 230), (0x80, 231),
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RoninHardwareProfile:
+    """On-board EVision V2 hardware function settings (`0x05` / `0x06`)."""
+
+    light_mode: int
+    brightness: int
+    key_wasd: bool
+    six_key_no_conflict: bool
+    lock_win: bool
+    report_rate: int
+    hit_delay: int
+    raw_block: bytes
 
 
 class _RoninTransport(Protocol):
@@ -277,6 +292,80 @@ class EvoFoxRoninDriver:
             self._query(RONIN_CMD_END_DYNAMIC_COLORS)
         finally:
             self._close_only()
+
+    def read_hardware_profile(self) -> RoninHardwareProfile | None:
+        """Read onboard profile 0 settings (`0x05`) for Win-lock, WASD swap, polling, and debounce."""
+        temp_opened = False
+        tr = self._transport
+        if tr is None:
+            tr = self._opener()
+            if tr is None:
+                return None
+            self._transport = tr
+            temp_opened = True
+        try:
+            resp = self._query(RONIN_CMD_GET_FUNC, offset=0, length=56)
+            if not resp:
+                return None
+            p = bytes(resp[8:64])
+            return RoninHardwareProfile(
+                light_mode=p[1],
+                brightness=p[2],
+                key_wasd=p[19] != 0,
+                six_key_no_conflict=p[20] != 0,
+                lock_win=p[21] != 0,
+                report_rate=p[22],
+                hit_delay=p[24],
+                raw_block=p,
+            )
+        finally:
+            if temp_opened:
+                self._close_only()
+
+    def apply_hardware_profile(
+        self,
+        *,
+        lock_win: bool | None = None,
+        key_wasd: bool | None = None,
+        hit_delay: int | None = None,
+        report_rate: int | None = None,
+        light_mode: int | None = None,
+    ) -> bool:
+        """Explicitly update EVision onboard hardware switches/debounce (`0x01 -> 0x06 -> 0x02`)."""
+        temp_opened = False
+        if self._transport is None:
+            tr = self._opener()
+            if tr is None:
+                return False
+            self._transport = tr
+            temp_opened = True
+        try:
+            resp = self._query(RONIN_CMD_GET_FUNC, offset=0, length=56)
+            if not resp:
+                return False
+            blk = bytearray(resp[8:64])
+            if lock_win is not None:
+                blk[21] = 1 if lock_win else 0
+            if key_wasd is not None:
+                blk[19] = 1 if key_wasd else 0
+            if hit_delay is not None:
+                blk[24] = max(0, min(4, int(hit_delay)))
+            if report_rate is not None:
+                blk[22] = max(0, min(3, int(report_rate)))
+            if light_mode is not None:
+                blk[1] = max(1, min(30, int(light_mode)))
+                blk[2] = max(1, min(4, blk[2] or 4))
+
+            if (
+                self._query(RONIN_CMD_START_COMM) is None
+                or self._query(RONIN_CMD_SET_FUNC, offset=0, data=bytes(blk)) is None
+                or self._query(RONIN_CMD_STOP_COMM) is None
+            ):
+                return False
+            return True
+        finally:
+            if temp_opened:
+                self._close_only()
 
     def _close_only(self) -> None:
         self._last_sent = None

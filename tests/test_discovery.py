@@ -1,4 +1,4 @@
-from ambisync.discovery import classify_hid_devices
+from ambisync.discovery import classify_hid_devices, detect_conflicting_rgb_apps
 from ambisync.hid_win32 import HidDeviceInfo
 
 
@@ -98,3 +98,25 @@ def test_is_asus_aura_interface_ignores_hotkey_0076_with_zero_out_len():
     )
     assert is_asus_aura_interface(hotkey_if) is False
     assert is_asus_aura_interface(aura_if) is True
+
+
+def test_detect_conflicts_and_evision_wireless_warning():
+    conflicts = detect_conflicting_rgb_apps({"svchost.exe", "LightingService.exe", "SignalRgb.exe"})
+    assert "ASUS Armoury Crate LightingService" in conflicts
+    assert "SignalRGB" in conflicts
+
+    bt_ronin = HidDeviceInfo(
+        path="\\\\?\\hid#ronin_bt",
+        vid=0x320F,
+        pid=0x5055,
+        usage_page=0xFF01,
+        usage=0x0001,
+        in_len=64,
+        out_len=64,
+        feat_len=0,
+        product_name="EvoFox Ronin Wireless",
+    )
+    detected = classify_hid_devices([bt_ronin], openrgb_running=False, openrgb_installed=False)
+    assert len(detected) == 1
+    assert detected[0].kind == "evision_wireless"
+    assert "USB" in detected[0].backend

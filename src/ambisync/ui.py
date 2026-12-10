@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import atexit
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import signal
 import threading
+import time
 import tkinter as tk
-from dataclasses import replace
 
 import customtkinter as ctk
 from PIL import Image, ImageDraw
@@ -23,7 +24,7 @@ from ambisync.config import (
     save_user_settings,
     set_autostart_enabled,
 )
-from ambisync.discovery import install_openrgb_via_winget
+from ambisync.discovery import install_openrgb_via_winget, open_openrgb_gui
 from ambisync.engine import AmbiSyncEngine
 
 ctk.set_appearance_mode("dark")
@@ -69,6 +70,79 @@ def ensure_app_icon(target_path: Path | None = None) -> Path | None:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class KeyTestState:
+    """Snapshot produced by `KeyTestTracker` for switch chatter & NKRO testing."""
+
+    last_event: str
+    active_count: int
+    peak_simultaneous: int
+    chatter_count: int
+    chatter_keys: tuple[str, ...] = field(default_factory=tuple)
+
+
+class KeyTestTracker:
+    """Tracks key press timing, simultaneous NKRO depth, and mechanical switch chatter."""
+
+    def __init__(self, chatter_threshold_ms: float = 25.0) -> None:
+        self._chatter_ms = chatter_threshold_ms
+        self._pressed_at: dict[str, float] = {}
+        self._released_at: dict[str, float] = {}
+        self._peak = 0
+        self._chatter_count = 0
+        self._chatter_keys: list[str] = []
+        self._last_event = "Click box & press any keys..."
+
+    def reset(self) -> KeyTestState:
+        self._pressed_at.clear()
+        self._released_at.clear()
+        self._peak = 0
+        self._chatter_count = 0
+        self._chatter_keys.clear()
+        self._last_event = "Cleared — type keys to test."
+        return self.snapshot()
+
+    def on_press(self, key_name: str, now: float | None = None) -> KeyTestState:
+        ts = time.perf_counter() if now is None else now
+        k = key_name or "?"
+        if k in self._pressed_at:
+            return self.snapshot()  # Ignore OS key auto-repeat while physically held
+        prev_rel = self._released_at.get(k)
+        chatter_note = ""
+        if prev_rel is not None:
+            gap_ms = (ts - prev_rel) * 1000.0
+            if 0.0 <= gap_ms < self._chatter_ms:
+                self._chatter_count += 1
+                if k not in self._chatter_keys:
+                    self._chatter_keys.append(k)
+                chatter_note = f" [CHATTER {gap_ms:.0f}ms]"
+        self._pressed_at[k] = ts
+        self._peak = max(self._peak, len(self._pressed_at))
+        self._last_event = f"DOWN '{k}'{chatter_note}"
+        return self.snapshot()
+
+    def on_release(self, key_name: str, now: float | None = None) -> KeyTestState:
+        ts = time.perf_counter() if now is None else now
+        k = key_name or "?"
+        down_ts = self._pressed_at.pop(k, None)
+        self._released_at[k] = ts
+        if down_ts is not None:
+            held_ms = (ts - down_ts) * 1000.0
+            self._last_event = f"UP '{k}' (held {held_ms:.0f}ms)"
+        else:
+            self._last_event = f"UP '{k}'"
+        return self.snapshot()
+
+    def snapshot(self) -> KeyTestState:
+        return KeyTestState(
+            last_event=self._last_event,
+            active_count=len(self._pressed_at),
+            peak_simultaneous=self._peak,
+            chatter_count=self._chatter_count,
+            chatter_keys=tuple(self._chatter_keys),
+        )
+
+
 class AmbiSyncApp:
     """Desktop HUD + system tray controller managing the AmbiSyncEngine lifecycle."""
 
@@ -101,6 +175,8 @@ class AmbiSyncApp:
         self._known_monitors: list[str] = []
         self._driver_installing = False
         self._driver_status_msg = ""
+        self._drivers_win: ctk.CTkToplevel | None = None
+        self._key_tracker = KeyTestTracker()
         self._build_ui()
         self._fit_window_height()
 
@@ -119,6 +195,17 @@ class AmbiSyncApp:
         hdr = ctk.CTkFrame(self.root, fg_color="transparent")
         hdr.pack(fill="x", padx=12, pady=(10, 6))
         ctk.CTkLabel(hdr, text="AMBISYNC", font=("Segoe UI", 17, "bold"), height=22, text_color=_TEXT).pack(side="left")
+        self.drivers_btn = ctk.CTkButton(
+            hdr,
+            text="Drivers & Keys",
+            command=self.open_drivers_window,
+            height=24,
+            width=102,
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#1f2533",
+            hover_color="#2d3548",
+        )
+        self.drivers_btn.pack(side="right", padx=(8, 0))
         self.fps_lbl = ctk.CTkLabel(hdr, text="0.0 FPS · DXGI", font=("Consolas", 12), height=20, text_color=_CYAN)
         self.fps_lbl.pack(side="right")
 
@@ -563,8 +650,12 @@ class AmbiSyncApp:
         notices: list[str] = []
         if self._driver_status_msg:
             notices.append(self._driver_status_msg)
+        elif tel.wireless_notice:
+            notices.append(tel.wireless_notice)
         elif tel.needs_openrgb_setup and tel.discovery_summary:
             notices.append(f"External keyboard detected ({tel.discovery_summary}) — click Install / Start OpenRGB to sync it.")
+        if tel.conflicts:
+            notices.append(f"Conflicting RGB app running: {', '.join(tel.conflicts)} — Pause & Release or close it if colors flicker.")
         if tel.ghelper_polling_conflict:
             notices.append("G-Helper Aura is in a polling mode — switch G-Helper to Static/Gradient to stop flicker.")
         if tel.sustained_black and not tel.paused:
@@ -593,10 +684,199 @@ class AmbiSyncApp:
 
         self.root.after(66, self._refresh_ui_loop)
 
+    def open_drivers_window(self) -> None:
+        """Open the Devices, Drivers & Keyboard Chatter Diagnostics panel."""
+        if self._drivers_win is not None and self._drivers_win.winfo_exists():
+            self._drivers_win.lift()
+            self._drivers_win.focus_force()
+            return
+
+        win = ctk.CTkToplevel(self.root)
+        win.title("AmbiSync — Devices, Drivers & Key Tester")
+        win.geometry("470x580")
+        win.resizable(False, False)
+        win.configure(fg_color=_BG)
+        self._drivers_win = win
+
+        def _close_modal() -> None:
+            self._drivers_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close_modal)
+
+        tel = self.engine.get_telemetry()
+        # 1) Detected Hardware & Conflict Status
+        card1 = ctk.CTkFrame(win, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
+        card1.pack(fill="x", padx=12, pady=(12, 8))
+        ctk.CTkLabel(card1, text="DETECTED KEYBOARDS & DRIVER STATUS", font=("Segoe UI", 10, "bold"), text_color=_MUTED).pack(
+            anchor="w", padx=12, pady=(8, 4)
+        )
+        if tel.detected_devices:
+            dev_lines = [f"• {d.name} ({d.vid:04X}:{d.pid:04X}) — {d.backend}" for d in tel.detected_devices]
+        else:
+            dev_lines = ["• No native/OpenRGB keyboards detected yet."]
+        if tel.conflicts:
+            dev_lines.append(f"⚠ Conflicting RGB Software: {', '.join(tel.conflicts)}")
+        if tel.wireless_notice:
+            dev_lines.append(f"⚠ {tel.wireless_notice}")
+        ctk.CTkLabel(
+            card1, text="\n".join(dev_lines), font=("Segoe UI", 11), text_color=_TEXT, justify="left", wraplength=425
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+
+        btn_row = ctk.CTkFrame(card1, fg_color="transparent")
+        btn_row.pack(fill="x", padx=12, pady=(0, 10))
+        ctk.CTkButton(
+            btn_row, text="Install / Start OpenRGB", command=self._on_install_drivers, height=28, width=148, fg_color="#1d4ed8"
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            btn_row, text="Open OpenRGB UI", command=open_openrgb_gui, height=28, width=124, fg_color="#1f2533"
+        ).pack(side="left", padx=(0, 6))
+        release_btn = ctk.CTkButton(
+            btn_row,
+            text=("Resume Sync" if self.engine.is_paused else "Release to Vendor App"),
+            height=28,
+            fg_color="#0891b2",
+        )
+        def _toggle_release() -> None:
+            self.toggle_pause()
+            release_btn.configure(text=("Resume Sync" if self.engine.is_paused else "Release to Vendor App"))
+        release_btn.configure(command=_toggle_release)
+        release_btn.pack(side="right", expand=True, fill="x")
+
+        # 2) EVision / Ronin On-board Hardware Controls
+        card2 = ctk.CTkFrame(win, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
+        card2.pack(fill="x", padx=12, pady=(0, 8))
+        ctk.CTkLabel(card2, text="EVISION / RONIN ON-BOARD DRIVER SETTINGS", font=("Segoe UI", 10, "bold"), text_color=_MUTED).pack(
+            anchor="w", padx=12, pady=(8, 4)
+        )
+        winlock_var = ctk.BooleanVar(value=False)
+        wasd_var = ctk.BooleanVar(value=False)
+        debounce_var = ctk.StringVar(value="0 (Fast)")
+        status_hw_lbl = ctk.CTkLabel(card2, text="Click 'Read Current' if an EVision keyboard is connected via USB.", font=("Segoe UI", 11), text_color=_MUTED)
+
+        row_sw = ctk.CTkFrame(card2, fg_color="transparent")
+        row_sw.pack(fill="x", padx=12, pady=(2, 6))
+        ctk.CTkCheckBox(row_sw, text="Win-Key Lock", variable=winlock_var, checkbox_width=18, checkbox_height=18).pack(side="left", padx=(0, 14))
+        ctk.CTkCheckBox(row_sw, text="Swap WASD ↔ Arrows", variable=wasd_var, checkbox_width=18, checkbox_height=18).pack(side="left")
+
+        row_db = ctk.CTkFrame(card2, fg_color="transparent")
+        row_db.pack(fill="x", padx=12, pady=(0, 6))
+        ctk.CTkLabel(row_db, text="Anti-Chatter Debounce:", font=("Segoe UI", 11), text_color=_TEXT).pack(side="left")
+        ctk.CTkOptionMenu(
+            row_db,
+            values=["0 (Fast)", "1", "2 (Balanced)", "3", "4 (Anti-Chatter)"],
+            variable=debounce_var,
+            width=145,
+            fg_color="#1d2230",
+        ).pack(side="right")
+
+        def _read_hw() -> None:
+            prof = self.engine.read_ronin_hardware() if hasattr(self.engine, "read_ronin_hardware") else None
+            if prof is None:
+                status_hw_lbl.configure(text="No EVision USB keyboard available (check USB cable).", text_color=_AMBER)
+                return
+            winlock_var.set(prof.lock_win)
+            wasd_var.set(prof.key_wasd)
+            opts_map = {0: "0 (Fast)", 1: "1", 2: "2 (Balanced)", 3: "3", 4: "4 (Anti-Chatter)"}
+            debounce_var.set(opts_map.get(prof.hit_delay, "0 (Fast)"))
+            status_hw_lbl.configure(
+                text=f"Loaded: mode={prof.light_mode}, NKRO={prof.six_key_no_conflict}, debounce={prof.hit_delay}",
+                text_color=_GREEN,
+            )
+
+        def _apply_hw(reset_wave: bool = False) -> None:
+            delay_val = int(debounce_var.get().split()[0])
+            ok = (
+                self.engine.apply_ronin_hardware(
+                    lock_win=bool(winlock_var.get()),
+                    key_wasd=bool(wasd_var.get()),
+                    hit_delay=delay_val,
+                    light_mode=1 if reset_wave else None,
+                )
+                if hasattr(self.engine, "apply_ronin_hardware")
+                else False
+            )
+            status_hw_lbl.configure(
+                text="Applied onboard settings cleanly." if ok else "Failed — ensure EVision keyboard is plugged in over USB.",
+                text_color=_GREEN if ok else _RED,
+            )
+
+        row_hw_btn = ctk.CTkFrame(card2, fg_color="transparent")
+        row_hw_btn.pack(fill="x", padx=12, pady=(2, 4))
+        ctk.CTkButton(row_hw_btn, text="Read Current", command=_read_hw, height=26, width=105, fg_color="#1f2533").pack(side="left", padx=(0, 6))
+        ctk.CTkButton(row_hw_btn, text="Apply Settings", command=lambda: _apply_hw(False), height=26, width=115, fg_color="#0891b2").pack(
+            side="left", padx=(0, 6)
+        )
+        ctk.CTkButton(row_hw_btn, text="Reset Onboard Wave", command=lambda: _apply_hw(True), height=26, fg_color="#374151").pack(
+            side="right", expand=True, fill="x"
+        )
+        status_hw_lbl.pack(anchor="w", padx=12, pady=(2, 8))
+
+        # 3) Live Key-Press & Anti-Chatter Diagnostic
+        card3 = ctk.CTkFrame(win, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
+        card3.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        hdr3 = ctk.CTkFrame(card3, fg_color="transparent")
+        hdr3.pack(fill="x", padx=12, pady=(8, 4))
+        ctk.CTkLabel(hdr3, text="LIVE KEY-PRESS & CHATTER TESTER", font=("Segoe UI", 10, "bold"), text_color=_MUTED).pack(side="left")
+
+        stats_lbl = ctk.CTkLabel(card3, text="Active: 0  |  Peak Simultaneous: 0  |  Chatter (<25ms): 0", font=("Consolas", 11), text_color=_CYAN)
+        last_lbl = ctk.CTkLabel(card3, text="Click box below and type to detect missed keys or switch bounce.", font=("Consolas", 11), text_color=_TEXT)
+
+        placeholder = "Click here & type (e.g. 'with worked keyboard') to test keys...\n"
+        test_box = ctk.CTkTextbox(card3, height=70, fg_color="#080a0f", border_width=1, border_color=_LINE, font=("Consolas", 11))
+        test_box.insert("1.0", placeholder)
+        cleared_placeholder = [False]
+
+        def _update_key_ui(st: KeyTestState) -> None:
+            chat_suffix = f" ({', '.join(st.chatter_keys)})" if st.chatter_keys else ""
+            stats_lbl.configure(
+                text=f"Active: {st.active_count}  |  Peak NKRO: {st.peak_simultaneous}  |  Chatter: {st.chatter_count}{chat_suffix}",
+                text_color=_RED if st.chatter_count > 0 else _CYAN,
+            )
+            last_lbl.configure(text=st.last_event)
+
+        def _on_focus(_ev) -> None:
+            if not cleared_placeholder[0]:
+                cleared_placeholder[0] = True
+                test_box.delete("1.0", "end")
+
+        def _on_kp(ev) -> None:
+            _update_key_ui(self._key_tracker.on_press(ev.keysym))
+
+        def _on_kr(ev) -> None:
+            _update_key_ui(self._key_tracker.on_release(ev.keysym))
+
+        def _reset_tester() -> None:
+            cleared_placeholder[0] = True
+            test_box.delete("1.0", "end")
+            _update_key_ui(self._key_tracker.reset())
+
+        ctk.CTkButton(hdr3, text="Clear", command=_reset_tester, height=22, width=56, fg_color="#1f2533").pack(side="right")
+        test_box.bind("<FocusIn>", _on_focus)
+        test_box.bind("<KeyPress>", _on_kp)
+        test_box.bind("<KeyRelease>", _on_kr)
+        test_box.pack(fill="x", padx=12, pady=(2, 6))
+        last_lbl.pack(anchor="w", padx=12, pady=(0, 2))
+        stats_lbl.pack(anchor="w", padx=12, pady=(0, 8))
+
+        win.update_idletasks()
+        scale = float(win._get_window_scaling()) if hasattr(win, "_get_window_scaling") else 1.0
+        req_h = int((win.winfo_reqheight() / max(0.5, scale)) + 12)
+        win.geometry(f"470x{max(540, req_h)}")
+
     def _safe_shutdown(self) -> None:
         if self._closing:
             return
         self._closing = True
+        if self._drivers_win is not None:
+            try:
+                self._drivers_win.destroy()
+            except Exception:
+                pass
+            self._drivers_win = None
         try:
             self.engine.stop()
         except Exception:

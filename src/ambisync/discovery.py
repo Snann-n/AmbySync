@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
+from ctypes import wintypes
 import logging
 import os
 from pathlib import Path
@@ -44,11 +46,75 @@ EXTERNAL_RGB_KB_VIDS: frozenset[int] = frozenset({
 })
 
 
+CONFLICTING_RGB_PROCESSES: dict[str, str] = {
+    "lightingservice.exe": "ASUS Armoury Crate LightingService",
+    "armourycrate.usersessionhelper.exe": "ASUS Armoury Crate",
+    "razerappengine.exe": "Razer Synapse",
+    "razer synapse 3.exe": "Razer Synapse 3",
+    "icue.exe": "Corsair iCUE",
+    "lghub_agent.exe": "Logitech G HUB",
+    "signalrgb.exe": "SignalRGB",
+    "evofox.exe": "EvoFox Configurator",
+}
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def list_running_process_names() -> set[str]:
+    """Enumerate running Windows process executable names quickly via Toolhelp32."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if snap == wintypes.HANDLE(-1).value or not snap:
+        return set()
+    names: set[str] = set()
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if k32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                if entry.szExeFile:
+                    names.add(entry.szExeFile.lower())
+                if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+    return names
+
+
+def detect_conflicting_rgb_apps(process_names: set[str] | None = None) -> tuple[str, ...]:
+    """Return friendly names of running third-party RGB apps that may fight over HID handles."""
+    procs = {p.lower() for p in (process_names if process_names is not None else list_running_process_names())}
+    found = [label for exe, label in CONFLICTING_RGB_PROCESSES.items() if exe in procs]
+    return tuple(dict.fromkeys(found))
+
+
 @dataclass(frozen=True, slots=True)
 class DetectedDevice:
     """One detected keyboard or RGB controller discovered on this PC."""
 
-    kind: str  # "asus_aura" | "evision_v2" | "openrgb" | "external_keyboard"
+    kind: str  # "asus_aura" | "evision_v2" | "evision_wireless" | "openrgb" | "external_keyboard"
     name: str
     vid: int
     pid: int
@@ -58,13 +124,15 @@ class DetectedDevice:
 
 @dataclass(frozen=True, slots=True)
 class DiscoverySnapshot:
-    """Full snapshot of native + OpenRGB hardware & driver readiness."""
+    """Full snapshot of native + OpenRGB hardware, conflicts, and driver readiness."""
 
     devices: tuple[DetectedDevice, ...]
     openrgb_installed: bool
     openrgb_running: bool
     needs_openrgb_setup: bool
     summary: str
+    conflicts: tuple[str, ...] = ()
+    wireless_notice: str = ""
 
 
 def is_asus_aura_interface(dev: HidDeviceInfo) -> bool:
@@ -137,6 +205,25 @@ def classify_hid_devices(
                     needs_driver=not openrgb_running,
                 )
             )
+
+    # Check if EVision keyboard is attached in Bluetooth/wireless mode (0xFF01 only, no 0xFF1C).
+    for dev in infos:
+        if dev.vid in EVISION_VIDS and dev.usage_page == 0xFF01:
+            if not any(d.kind == "evision_v2" and d.vid == dev.vid and d.pid == dev.pid for d in devices):
+                key = ("evision_wireless", dev.vid, dev.pid)
+                if key not in seen_native:
+                    seen_native.add(key)
+                    label = dev.product_name or f"EVision Keyboard ({dev.vid:04X}:{dev.pid:04X})"
+                    devices.append(
+                        DetectedDevice(
+                            "evision_wireless",
+                            label,
+                            dev.vid,
+                            dev.pid,
+                            "Wireless/BT Read-Only — Switch to USB Cable",
+                            needs_driver=False,
+                        )
+                    )
 
     for orgb_name in openrgb_device_names:
         devices.append(DetectedDevice("openrgb", orgb_name, 0, 0, "OpenRGB SDK", False))
@@ -236,12 +323,33 @@ def install_openrgb_via_winget(timeout_s: int = 180) -> tuple[bool, str]:
     return (False, "OpenRGB installed — open it once and click SDK Server -> Start Server.")
 
 
+def open_openrgb_gui() -> bool:
+    """Launch OpenRGB GUI window so users can configure custom zones/LED counts."""
+    exe = find_openrgb_executable()
+    if exe is None:
+        return False
+    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        subprocess.Popen([str(exe)], cwd=str(exe.parent), creationflags=creationflags)
+        return True
+    except OSError:
+        return False
+
+
 def discover_hardware(openrgb_device_names: tuple[str, ...] = ()) -> DiscoverySnapshot:
-    """Scan local USB HID + OpenRGB availability to report active devices and driver needs."""
+    """Scan local USB HID + OpenRGB availability + conflicting RGB software."""
     infos = enumerate_hid_devices()
     installed = find_openrgb_executable() is not None
     running = is_openrgb_server_reachable()
     devices = tuple(classify_hid_devices(infos, running, installed, openrgb_device_names))
+    conflicts = detect_conflicting_rgb_apps()
+
+    wireless = next((d for d in devices if d.kind == "evision_wireless"), None)
+    wireless_notice = (
+        f"{wireless.name} is in Bluetooth/wireless mode — plug in USB cable to enable RGB & driver settings."
+        if wireless is not None
+        else ""
+    )
 
     has_native = any(d.kind in ("asus_aura", "evision_v2") for d in devices)
     needs_setup = (not running) and (any(d.needs_driver for d in devices) or (not has_native))
@@ -258,4 +366,6 @@ def discover_hardware(openrgb_device_names: tuple[str, ...] = ()) -> DiscoverySn
         openrgb_running=running,
         needs_openrgb_setup=needs_setup,
         summary=summary,
+        conflicts=conflicts,
+        wireless_notice=wireless_notice,
     )

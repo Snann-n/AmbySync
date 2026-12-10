@@ -58,6 +58,14 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         logging.getLogger("ambisync").exception("Fatal error in AmbiSync")
         raise
+    finally:
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle(mutex)
+        except Exception:
+            pass
     return 0
 
 

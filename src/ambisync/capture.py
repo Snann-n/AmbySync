@@ -190,9 +190,14 @@ class _GdiBufferCache:
 _gdi_cache = _GdiBufferCache()
 
 
-def _gdi_grab_rgb(monitor_index: int = 0, out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
+def _gdi_grab_rgb(
+    monitor_index: int = 0,
+    out_w: int = 96,
+    out_h: int = 54,
+    cache: _GdiBufferCache | None = None,
+) -> np.ndarray | None:
     """Capture target monitor downscaled to `out_w x out_h` RGB via cached GDI StretchBlt."""
-    return _gdi_cache.grab(monitor_index=monitor_index, out_w=out_w, out_h=out_h)
+    return (cache or _gdi_cache).grab(monitor_index=monitor_index, out_w=out_w, out_h=out_h)
 
 
 def _dxgi_bgra_to_small_rgb(frame: np.ndarray | None, out_w: int = 96, out_h: int = 54) -> np.ndarray | None:
@@ -215,6 +220,7 @@ class ScreenCapturer:
         self._dxgi_failures = 0
         self._dxgi_disabled = False
         self._last_dxgi_attempt = 0.0
+        self._gdi = _GdiBufferCache()
         self.backend_name = "init"
         self.reinit()
 
@@ -238,6 +244,9 @@ class ScreenCapturer:
             self.backend_name = "GDI"
             _log.warning("DXGI create failed (%r); falling back to GDI StretchBlt", exc)
 
+    def _grab_gdi(self) -> np.ndarray | None:
+        return _gdi_grab_rgb(self.monitor_index, cache=self._gdi)
+
     def grab(self) -> np.ndarray | None:
         """Grab latest RGB frame, automatically failing over to GDI if DXGI grab throws."""
         if self._cam is not None:
@@ -253,7 +262,7 @@ class ScreenCapturer:
                     self.close()
                     self.backend_name = "GDI"
                     _log.info("Switched capture backend to GDI StretchBlt after repeated DXGI errors")
-                    return _gdi_grab_rgb(self.monitor_index)
+                    return self._grab_gdi()
                 self.reinit()
                 return None
 
@@ -262,7 +271,7 @@ class ScreenCapturer:
             if self._cam is not None:
                 return self.grab()
 
-        return _gdi_grab_rgb(self.monitor_index)
+        return self._grab_gdi()
 
     def close(self) -> None:
         if self._cam is not None:
@@ -271,4 +280,4 @@ class ScreenCapturer:
             except Exception:
                 pass
             self._cam = None
-        _gdi_cache.close()
+        self._gdi.close()

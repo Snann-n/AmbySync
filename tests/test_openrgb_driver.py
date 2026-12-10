@@ -62,11 +62,14 @@ def test_map_openrgb_matrix_and_send_restore():
     assert coords[1] == (0, 13)
 
     client = _FakeClient([native_asus, kb])
+    clock = [10.0]
     drv = OpenRGBDriver(
         client_factory=lambda: client,
         skip_device_fn=lambda n: "asus" in n.lower(),
         min_interval_s=0.0,
+        keepalive_interval_s=0.5,
         delta_threshold=4,
+        clock=lambda: clock[0],
     )
     assert drv.connect() is True
     assert drv.device_names == ("Razer Huntsman",)
@@ -80,9 +83,15 @@ def test_map_openrgb_matrix_and_send_restore():
     assert kb.sent_frames[0][0] == [(240, 20, 10), (10, 200, 250)]
     assert kb.sent_frames[0][1] is True
 
-    # Identical frame is delta-gated
+    # Identical frame within keepalive window is delta-gated
+    clock[0] = 10.1
     assert drv.send_grid(grid) is True
     assert len(kb.sent_frames) == 1
+
+    # After keepalive window elapses, keepalive re-sends frame so firmware stays in Direct mode
+    clock[0] = 10.65
+    assert drv.send_grid(grid) is True
+    assert len(kb.sent_frames) == 2
 
     drv.restore_and_close()
     assert kb.active_mode == 0

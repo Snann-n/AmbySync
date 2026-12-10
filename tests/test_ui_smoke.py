@@ -2,7 +2,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ambisync.config import PRESETS, GHelperState, SyncSettings
-from ambisync.ui import AmbiSyncApp, create_tray_icon_image, ensure_app_icon
+from ambisync.discovery import DetectedDevice
+from ambisync.ui import AmbiSyncApp, KeyTestTracker, create_tray_icon_image, ensure_app_icon
 
 
 def test_tray_icon_renders_active_and_paused(tmp_path: Path):
@@ -54,6 +55,12 @@ def test_ui_layout_footer_buttons_unclipped_and_notice_reflows(tmp_path: Path):
                 needs_openrgb_setup=True,
                 openrgb_installed=False,
                 discovery_summary="Razer Huntsman V2",
+                detected_devices=(
+                    DetectedDevice("asus_aura", "N-KEY Device", 0x0B05, 0x19B6, "Native Direct HID", False),
+                    DetectedDevice("external_keyboard", "Razer Huntsman V2", 0x1532, 0x028A, "Needs OpenRGB", True),
+                ),
+                conflicts=("SignalRGB",),
+                wireless_notice="",
             )
 
     monitors_seq = [["Display 1 (1920,1200)"], ["Display 1 (1920,1200)", "Display 2 (2560,1440)"]]
@@ -99,6 +106,31 @@ def test_ui_layout_footer_buttons_unclipped_and_notice_reflows(tmp_path: Path):
             assert (app.pause_btn.winfo_rooty() + app.pause_btn.winfo_height()) <= (
                 app.root.winfo_rooty() + app.root.winfo_height()
             )
+            # Open Devices & Drivers modal cleanly and verify it closes without errors
+            app.open_drivers_window()
+            app.root.update_idletasks()
+            assert app._drivers_win is not None and app._drivers_win.winfo_exists()
         finally:
             app.quit_app()
             assert app.engine.stopped is True
+
+
+def test_key_test_tracker_detects_chatter_and_nkro_peak():
+    tracker = KeyTestTracker(chatter_threshold_ms=25.0)
+    # Normal W press/release
+    st1 = tracker.on_press("w", now=1.000)
+    assert st1.peak_simultaneous == 1
+    assert st1.chatter_count == 0
+    tracker.on_release("w", now=1.080)
+
+    # Multi-key NKRO chord (a + s + d simultaneously)
+    tracker.on_press("a", now=2.000)
+    tracker.on_press("s", now=2.010)
+    st_chord = tracker.on_press("d", now=2.020)
+    assert st_chord.peak_simultaneous == 3
+
+    # Release d and double-press d within 10ms -> switch chatter!
+    tracker.on_release("d", now=2.100)
+    st_chat = tracker.on_press("d", now=2.110)
+    assert st_chat.chatter_count == 1
+    assert "d" in st_chat.chatter_keys
