@@ -16,8 +16,10 @@ _log = logging.getLogger("ambisync.engine")
 from ambisync.capture import ScreenCapturer
 from ambisync.color_engine import ColorPipeline
 from ambisync.config import GHelperState, SyncSettings, read_ghelper_state
+from ambisync.discovery import DiscoverySnapshot, discover_hardware, launch_openrgb_server
 from ambisync.drivers.asus_aura import AsusAuraDriver
 from ambisync.drivers.evofox_ronin import EvoFoxRoninDriver
+from ambisync.drivers.openrgb_driver import OpenRGBDriver
 
 
 class _Capturer(Protocol):
@@ -188,10 +190,15 @@ class EngineTelemetry:
     ghelper_polling_conflict: bool
     last_preview_grid: np.ndarray | None
     last_asus_zones: np.ndarray | None
+    openrgb_connected: bool = False
+    openrgb_devices: tuple[str, ...] = ()
+    needs_openrgb_setup: bool = False
+    openrgb_installed: bool = False
+    discovery_summary: str = ""
 
 
 class AmbiSyncEngine:
-    """Coordinates screen capture, colour grading, and dual keyboard writers."""
+    """Coordinates screen capture, colour grading, and dual/universal keyboard writers."""
 
     def __init__(
         self,
@@ -199,7 +206,9 @@ class AmbiSyncEngine:
         capturer_factory: Callable[[int], _Capturer] | None = None,
         asus_driver: Any | None = None,
         ronin_driver: Any | None = None,
+        openrgb_driver: Any | None = None,
         ghelper_state: GHelperState | None = None,
+        discovery_fn: Callable[[tuple[str, ...]], DiscoverySnapshot] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._settings = settings
@@ -207,6 +216,12 @@ class AmbiSyncEngine:
         self._capturer_factory = capturer_factory or (lambda idx: ScreenCapturer(monitor_index=idx))
         self._asus = asus_driver if asus_driver is not None else AsusAuraDriver()
         self._ronin = ronin_driver if ronin_driver is not None else EvoFoxRoninDriver()
+        self._openrgb = (
+            openrgb_driver
+            if openrgb_driver is not None
+            else OpenRGBDriver(skip_device_fn=self._should_skip_openrgb)
+        )
+        self._discovery_fn = discovery_fn or (lambda names: discover_hardware(openrgb_device_names=names))
         self._pipeline = ColorPipeline()
 
         self._capturer: _Capturer | None = None
@@ -215,6 +230,7 @@ class AmbiSyncEngine:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._capture_thread: threading.Thread | None = None
+        self._discovery_thread: threading.Thread | None = None
 
         self._asus_slot = _DeviceSlot(
             name="asus",
@@ -232,12 +248,31 @@ class AmbiSyncEngine:
             restore_fn=self._ronin.restore_and_close,
             initial_enabled=settings.ronin_enabled,
         )
+        self._openrgb_slot = _DeviceSlot(
+            name="openrgb",
+            send_fn=self._openrgb.send_grid,
+            connect_fn=self._openrgb.connect,
+            is_connected_fn=lambda: self._openrgb.is_connected,
+            restore_fn=self._openrgb.restore_and_close,
+            initial_enabled=settings.openrgb_enabled,
+        )
 
         self._fps = 0.0
         self._sustained_black = False
         self._backend_name = "stopped"
         self._preview_grid: np.ndarray | None = None
         self._preview_asus: np.ndarray | None = None
+        self._discovery = DiscoverySnapshot(
+            devices=(), openrgb_installed=False, openrgb_running=False, needs_openrgb_setup=False, summary=""
+        )
+
+    def _should_skip_openrgb(self, name: str) -> bool:
+        low = name.lower()
+        if self._asus.is_connected and ("asus" in low or "rog" in low or "aura" in low):
+            return True
+        if self._ronin.is_connected and ("ronin" in low or "evofox" in low or "evision" in low or "320f" in low):
+            return True
+        return False
 
     @property
     def is_paused(self) -> bool:
@@ -254,6 +289,9 @@ class AmbiSyncEngine:
 
         self._asus_slot.start()
         self._ronin_slot.start()
+        self._openrgb_slot.start()
+        self._discovery_thread = threading.Thread(target=self._discovery_loop, name="ambisync-discovery", daemon=True)
+        self._discovery_thread.start()
         self._capture_thread = threading.Thread(target=self._capture_loop, name="ambisync-capture", daemon=True)
         self._capture_thread.start()
 
@@ -263,8 +301,10 @@ class AmbiSyncEngine:
         self._pause_event.set()
         self._asus_slot.set_paused(True)
         self._ronin_slot.set_paused(True)
+        self._openrgb_slot.set_paused(True)
         self._asus_slot.wait_paused(timeout=2.0)
         self._ronin_slot.wait_paused(timeout=2.0)
+        self._openrgb_slot.wait_paused(timeout=2.0)
 
     def resume(self) -> None:
         if not self._pause_event.is_set():
@@ -274,6 +314,7 @@ class AmbiSyncEngine:
             self._sustained_black = False
         self._asus_slot.set_paused(False)
         self._ronin_slot.set_paused(False)
+        self._openrgb_slot.set_paused(False)
         self._pause_event.clear()
 
     def update_settings(self, settings: SyncSettings) -> None:
@@ -284,14 +325,19 @@ class AmbiSyncEngine:
             self._settings = settings
         self._asus_slot.set_enabled(settings.asus_enabled)
         self._ronin_slot.set_enabled(settings.ronin_enabled)
+        self._openrgb_slot.set_enabled(settings.openrgb_enabled)
 
     def stop(self) -> None:
         self._stop_event.set()
         if self._capture_thread is not None:
             self._capture_thread.join(timeout=2.0)
             self._capture_thread = None
+        if self._discovery_thread is not None:
+            self._discovery_thread.join(timeout=1.0)
+            self._discovery_thread = None
         self._asus_slot.stop()
         self._ronin_slot.stop()
+        self._openrgb_slot.stop()
         with self._lock:
             self._backend_name = "stopped"
 
@@ -302,6 +348,8 @@ class AmbiSyncEngine:
             fps = self._fps
             black = self._sustained_black
             backend = self._backend_name
+            disc = self._discovery
+        orgb_names = tuple(getattr(self._openrgb, "device_names", ()) or ())
         return EngineTelemetry(
             fps=fps,
             paused=self.is_paused,
@@ -312,7 +360,32 @@ class AmbiSyncEngine:
             ghelper_polling_conflict=self._ghelper.is_polling_conflict,
             last_preview_grid=grid,
             last_asus_zones=asus_z,
+            openrgb_connected=bool(self._openrgb.is_connected),
+            openrgb_devices=orgb_names,
+            needs_openrgb_setup=disc.needs_openrgb_setup,
+            openrgb_installed=disc.openrgb_installed,
+            discovery_summary=disc.summary,
         )
+
+    def refresh_discovery(self) -> DiscoverySnapshot:
+        """Scan connected USB HID devices and OpenRGB server availability."""
+        orgb_names = tuple(getattr(self._openrgb, "device_names", ()) or ())
+        snap = self._discovery_fn(orgb_names)
+        if snap.openrgb_installed and not snap.openrgb_running and any(d.needs_driver for d in snap.devices):
+            if launch_openrgb_server(wait_s=2.0):
+                snap = self._discovery_fn(orgb_names)
+        with self._lock:
+            self._discovery = snap
+        return snap
+
+    def _discovery_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.refresh_discovery()
+            except Exception:
+                pass
+            if self._stop_event.wait(timeout=5.0):
+                break
 
     def _apply_pending_capture_ops(self) -> None:
         with self._lock:
@@ -383,8 +456,10 @@ class AmbiSyncEngine:
                     res = self._pipeline.process(frame, settings)
                     asus_out = self._scale_trim(res.asus_zones, settings.asus_brightness)
                     ronin_out = self._scale_trim(res.ronin_grid, settings.ronin_brightness)
+                    orgb_out = self._scale_trim(res.ronin_grid, settings.openrgb_brightness)
                     self._asus_slot.publish(asus_out)
                     self._ronin_slot.publish(ronin_out)
+                    self._openrgb_slot.publish(orgb_out)
 
                     now = time.perf_counter()
                     dt = max(1e-4, now - last_tick)

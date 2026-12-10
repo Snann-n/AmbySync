@@ -49,6 +49,11 @@ def test_ui_layout_footer_buttons_unclipped_and_notice_reflows(tmp_path: Path):
                 ghelper_polling_conflict=True,
                 last_preview_grid=None,
                 last_asus_zones=None,
+                openrgb_connected=False,
+                openrgb_devices=(),
+                needs_openrgb_setup=True,
+                openrgb_installed=False,
+                discovery_summary="Razer Huntsman V2",
             )
 
     monitors_seq = [["Display 1 (1920,1200)"], ["Display 1 (1920,1200)", "Display 2 (2560,1440)"]]
@@ -88,6 +93,7 @@ def test_ui_layout_footer_buttons_unclipped_and_notice_reflows(tmp_path: Path):
             app.root.update_idletasks()
             app.root.update()
             assert app.notice_lbl.winfo_ismapped()
+            assert app.setup_driver_btn.winfo_ismapped()
             assert app._known_monitors == monitors_seq[1]
             assert app.pause_btn.winfo_height() >= 30
             assert (app.pause_btn.winfo_rooty() + app.pause_btn.winfo_height()) <= (

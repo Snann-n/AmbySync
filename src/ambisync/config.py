@@ -31,8 +31,10 @@ class SyncSettings:
     monitor_index: int = 0
     asus_enabled: bool = True
     ronin_enabled: bool = True
+    openrgb_enabled: bool = True
     asus_brightness: float = 1.0
     ronin_brightness: float = 1.0
+    openrgb_brightness: float = 1.0
 
 
 PRESETS: dict[str, SyncSettings] = {

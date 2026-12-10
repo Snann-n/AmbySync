@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 import struct
@@ -128,6 +129,10 @@ _hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(_HIDP_CAPS)]
 _hid.HidP_GetCaps.restype = wintypes.LONG
 _hid.HidD_SetFeature.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
 _hid.HidD_SetFeature.restype = wintypes.BOOLEAN
+_hid.HidD_GetFeature.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
+_hid.HidD_GetFeature.restype = wintypes.BOOLEAN
+_hid.HidD_GetProductString.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
+_hid.HidD_GetProductString.restype = wintypes.BOOLEAN
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,15 +147,26 @@ class HidDeviceInfo:
     in_len: int
     out_len: int
     feat_len: int
+    product_name: str = ""
+
+
+def _read_product_string(handle: int) -> str:
+    buf = ctypes.create_unicode_buffer(128)
+    try:
+        if _hid.HidD_GetProductString(handle, buf, ctypes.sizeof(buf)):
+            return buf.value.strip()
+    except Exception:
+        pass
+    return ""
 
 
 def enumerate_hid_devices(
-    vid: int,
-    pid: int,
+    vid: int | None = None,
+    pid: int | None = None,
     usage_page: int | None = None,
     usage: int | None = None,
 ) -> list[HidDeviceInfo]:
-    """Enumerate present HID interfaces matching VID/PID and optional usage filters."""
+    """Enumerate present HID interfaces matching optional VID/PID/usage filters."""
     guid = _GUID()
     _hid.HidD_GetHidGuid(ctypes.byref(guid))
     devinfo = _setupapi.SetupDiGetClassDevsW(
@@ -187,7 +203,9 @@ def enumerate_hid_devices(
                 attrs.Size = ctypes.sizeof(_HIDD_ATTRIBUTES)
                 if not _hid.HidD_GetAttributes(h, ctypes.byref(attrs)):
                     continue
-                if attrs.VendorID != vid or attrs.ProductID != pid:
+                if vid is not None and attrs.VendorID != vid:
+                    continue
+                if pid is not None and attrs.ProductID != pid:
                     continue
                 pp = ctypes.c_void_p()
                 if not _hid.HidD_GetPreparsedData(h, ctypes.byref(pp)):
@@ -211,6 +229,7 @@ def enumerate_hid_devices(
                         in_len=caps.InputReportByteLength,
                         out_len=caps.OutputReportByteLength,
                         feat_len=caps.FeatureReportByteLength,
+                        product_name=_read_product_string(h),
                     )
                 )
             finally:
@@ -272,6 +291,15 @@ class HidHandle:
         arr = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
         return bool(_hid.HidD_SetFeature(self._handle, arr, len(data)))
 
+    def get_feature(self, report_id: int, length: int = 64) -> bytes | None:
+        if self._handle is None or length < 1:
+            return None
+        arr = (ctypes.c_ubyte * length)()
+        arr[0] = report_id & 0xFF
+        if not _hid.HidD_GetFeature(self._handle, arr, length):
+            return None
+        return bytes(arr)
+
     def write_report(self, data: bytes, timeout_ms: int = 500) -> bool:
         if self._handle is None:
             return False
@@ -325,4 +353,17 @@ def open_first_hid(vid: int, pid: int, usage_page: int, usage: int) -> HidHandle
         handle = HidHandle(dev.path)
         if handle.open():
             return handle
+    return None
+
+
+def open_matching_hid(
+    predicate: Callable[[HidDeviceInfo], bool],
+    vid: int | None = None,
+) -> HidHandle | None:
+    """Open the first present HID interface matching `predicate`."""
+    for dev in enumerate_hid_devices(vid=vid):
+        if predicate(dev):
+            handle = HidHandle(dev.path)
+            if handle.open():
+                return handle
     return None

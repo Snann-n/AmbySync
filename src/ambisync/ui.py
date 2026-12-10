@@ -23,6 +23,7 @@ from ambisync.config import (
     save_user_settings,
     set_autostart_enabled,
 )
+from ambisync.discovery import install_openrgb_via_winget
 from ambisync.engine import AmbiSyncEngine
 
 ctk.set_appearance_mode("dark")
@@ -98,6 +99,8 @@ class AmbiSyncApp:
         self._last_fit_h = 0
         self._ui_tick = 0
         self._known_monitors: list[str] = []
+        self._driver_installing = False
+        self._driver_status_msg = ""
         self._build_ui()
         self._fit_window_height()
 
@@ -123,11 +126,11 @@ class AmbiSyncApp:
         dev_card = ctk.CTkFrame(self.root, fg_color=_CARD, corner_radius=12, border_width=1, border_color=_LINE)
         dev_card.pack(fill="x", **pad, pady=(0, 8))
         row_dev = ctk.CTkFrame(dev_card, fg_color="transparent")
-        row_dev.pack(fill="x", padx=12, pady=8)
+        row_dev.pack(fill="x", padx=12, pady=(8, 4))
         self.asus_en_var = ctk.BooleanVar(value=self.settings.asus_enabled)
         self.asus_badge = ctk.CTkCheckBox(
             row_dev,
-            text="● ROG Strix (8 zones)",
+            text="● ASUS Aura",
             variable=self.asus_en_var,
             command=self._on_slider_change,
             font=("Segoe UI", 12, "bold"),
@@ -142,7 +145,7 @@ class AmbiSyncApp:
         self.ronin_en_var = ctk.BooleanVar(value=self.settings.ronin_enabled)
         self.ronin_badge = ctk.CTkCheckBox(
             row_dev,
-            text="● EvoFox Ronin (Per-Key)",
+            text="● EVision / Ronin",
             variable=self.ronin_en_var,
             command=self._on_slider_change,
             font=("Segoe UI", 12, "bold"),
@@ -153,6 +156,33 @@ class AmbiSyncApp:
             hover_color="#0e7490",
         )
         self.ronin_badge.pack(side="right")
+
+        row_dev2 = ctk.CTkFrame(dev_card, fg_color="transparent")
+        row_dev2.pack(fill="x", padx=12, pady=(0, 8))
+        self.orgb_en_var = ctk.BooleanVar(value=self.settings.openrgb_enabled)
+        self.orgb_badge = ctk.CTkCheckBox(
+            row_dev2,
+            text="○ OpenRGB Universal",
+            variable=self.orgb_en_var,
+            command=self._on_slider_change,
+            font=("Segoe UI", 12, "bold"),
+            text_color=_MUTED,
+            checkbox_width=18,
+            checkbox_height=18,
+            fg_color="#0891b2",
+            hover_color="#0e7490",
+        )
+        self.orgb_badge.pack(side="left")
+        self.setup_driver_btn = ctk.CTkButton(
+            row_dev2,
+            text="Install / Start OpenRGB",
+            command=self._on_install_drivers,
+            height=24,
+            width=155,
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#1d4ed8",
+            hover_color="#1e40af",
+        )
 
         self.notice_lbl = ctk.CTkLabel(
             dev_card,
@@ -337,6 +367,7 @@ class AmbiSyncApp:
             self.ronin_trim_sl.set(self.settings.ronin_brightness)
             self.asus_en_var.set(self.settings.asus_enabled)
             self.ronin_en_var.set(self.settings.ronin_enabled)
+            self.orgb_en_var.set(self.settings.openrgb_enabled)
             self.crop_var.set(self.settings.black_bar_crop)
             self._update_slider_labels()
         finally:
@@ -351,8 +382,10 @@ class AmbiSyncApp:
             monitor_index=self.settings.monitor_index,
             asus_enabled=self.settings.asus_enabled,
             ronin_enabled=self.settings.ronin_enabled,
+            openrgb_enabled=self.settings.openrgb_enabled,
             asus_brightness=self.settings.asus_brightness,
             ronin_brightness=self.settings.ronin_brightness,
+            openrgb_brightness=self.settings.openrgb_brightness,
         )
         self._sync_widgets_from_settings()
         self.engine.update_settings(self.settings)
@@ -373,11 +406,39 @@ class AmbiSyncApp:
             ronin_brightness=round(float(self.ronin_trim_sl.get()), 2),
             asus_enabled=bool(self.asus_en_var.get()),
             ronin_enabled=bool(self.ronin_en_var.get()),
+            openrgb_enabled=bool(self.orgb_en_var.get()),
             black_bar_crop=bool(self.crop_var.get()),
         )
         self._update_slider_labels()
         self.engine.update_settings(self.settings)
         save_user_settings(self.settings)
+
+    def _on_install_drivers(self) -> None:
+        if self._driver_installing:
+            return
+        self._driver_installing = True
+        self._driver_status_msg = "Installing / starting OpenRGB universal drivers..."
+        self.setup_driver_btn.configure(state="disabled", text="Working...")
+
+        def _worker() -> None:
+            ok, msg = install_openrgb_via_winget()
+            if hasattr(self.engine, "refresh_discovery"):
+                try:
+                    self.engine.refresh_discovery()
+                except Exception:
+                    pass
+            def _finish() -> None:
+                if self._closing:
+                    return
+                self._driver_installing = False
+                self._driver_status_msg = "" if ok else msg
+                self.setup_driver_btn.configure(state="normal", text="Install / Start OpenRGB")
+            try:
+                self.root.after(0, _finish)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="ambisync-driver-setup", daemon=True).start()
 
     def _on_autostart_toggle(self) -> None:
         want = bool(self.autostart_var.get())
@@ -464,22 +525,46 @@ class AmbiSyncApp:
             text_color=_AMBER if tel.paused else _CYAN,
         )
         if not self.settings.asus_enabled:
-            asus_txt, asus_col = "○ ROG Strix (Disabled)", _MUTED
+            asus_txt, asus_col = "○ ASUS Aura (Disabled)", _MUTED
         elif tel.asus_connected:
-            asus_txt, asus_col = "● ROG Strix (8 zones)", _GREEN
+            asus_txt, asus_col = "● ASUS Aura (Active)", _GREEN
         else:
-            asus_txt, asus_col = "○ ROG Strix (Offline)", _RED
+            asus_txt, asus_col = "○ ASUS Aura (Offline)", _RED
         self.asus_badge.configure(text=asus_txt, text_color=asus_col)
 
         if not self.settings.ronin_enabled:
-            ronin_txt, ronin_col = "○ EvoFox Ronin (Disabled)", _MUTED
+            ronin_txt, ronin_col = "○ EVision / Ronin (Disabled)", _MUTED
         elif tel.ronin_connected:
-            ronin_txt, ronin_col = "● EvoFox Ronin (Per-Key)", _GREEN
+            ronin_txt, ronin_col = "● EVision / Ronin (Per-Key)", _GREEN
         else:
-            ronin_txt, ronin_col = "○ EvoFox Ronin (Offline)", _RED
+            ronin_txt, ronin_col = "○ EVision / Ronin (Offline)", _RED
         self.ronin_badge.configure(text=ronin_txt, text_color=ronin_col)
 
+        if not self.settings.openrgb_enabled:
+            orgb_txt, orgb_col = "○ OpenRGB Universal (Disabled)", _MUTED
+        elif tel.openrgb_connected:
+            cnt = len(tel.openrgb_devices)
+            orgb_txt, orgb_col = f"● OpenRGB ({cnt} device{'s' if cnt != 1 else ''})", _GREEN
+        elif tel.openrgb_installed:
+            orgb_txt, orgb_col = "○ OpenRGB (Ready / Start)", _AMBER
+        else:
+            orgb_txt, orgb_col = "○ OpenRGB (Not Installed)", _MUTED
+        self.orgb_badge.configure(text=orgb_txt, text_color=orgb_col)
+
+        show_driver_btn = self._driver_installing or tel.needs_openrgb_setup or (tel.openrgb_installed and not tel.openrgb_connected)
+        if show_driver_btn and not self.setup_driver_btn.winfo_ismapped():
+            self.setup_driver_btn.configure(
+                text=("Start OpenRGB Server" if (tel.openrgb_installed and not self._driver_installing) else "Install / Start OpenRGB")
+            )
+            self.setup_driver_btn.pack(side="right")
+        elif not show_driver_btn and self.setup_driver_btn.winfo_ismapped():
+            self.setup_driver_btn.pack_forget()
+
         notices: list[str] = []
+        if self._driver_status_msg:
+            notices.append(self._driver_status_msg)
+        elif tel.needs_openrgb_setup and tel.discovery_summary:
+            notices.append(f"External keyboard detected ({tel.discovery_summary}) — click Install / Start OpenRGB to sync it.")
         if tel.ghelper_polling_conflict:
             notices.append("G-Helper Aura is in a polling mode — switch G-Helper to Static/Gradient to stop flicker.")
         if tel.sustained_black and not tel.paused:

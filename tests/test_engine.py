@@ -233,3 +233,38 @@ def test_engine_per_device_toggles_brightness_trims_and_backend_refresh():
     assert int(ronin.frames[-1].max()) < int(asus.frames[-1].max())
 
     engine.stop()
+
+
+def test_engine_openrgb_universal_slot_and_discovery_banner():
+    from ambisync.discovery import DetectedDevice, DiscoverySnapshot
+
+    frame = np.full((36, 64, 3), [30, 140, 240], dtype=np.uint8)
+    cap = _FakeCapturer([frame])
+    orgb = _FakeRonin()
+    orgb.device_names = ("Razer Huntsman V2",)
+
+    snap = DiscoverySnapshot(
+        devices=(DetectedDevice("external_keyboard", "Razer Huntsman V2", 0x1532, 0x028A, "OpenRGB SDK", False),),
+        openrgb_installed=True,
+        openrgb_running=True,
+        needs_openrgb_setup=False,
+        summary="Razer Huntsman V2",
+    )
+    engine = AmbiSyncEngine(
+        settings=replace(PRESETS["Anime"], asus_enabled=False, ronin_enabled=False, openrgb_enabled=True, openrgb_brightness=0.5),
+        capturer_factory=lambda _i: cap,
+        asus_driver=_FakeAsus(),
+        ronin_driver=_FakeRonin(),
+        openrgb_driver=orgb,
+        ghelper_state=GHelperState(aura_mode=24),
+        discovery_fn=lambda _n: snap,
+    )
+    engine.start()
+    time.sleep(0.18)
+    tel = engine.get_telemetry()
+    assert tel.openrgb_connected is True
+    assert tel.openrgb_devices == ("Razer Huntsman V2",)
+    assert tel.discovery_summary == "Razer Huntsman V2"
+    assert len(orgb.frames) >= 1
+    engine.stop()
+    assert orgb.restore_count == 1

@@ -6,6 +6,7 @@ from ambisync.drivers.asus_aura import (
     AsusAuraDriver,
     build_asus_direct_packet,
     build_asus_restore_packets,
+    build_asus_single_zone_packet,
 )
 
 
@@ -85,3 +86,20 @@ def test_asus_driver_lifecycle_and_missing_device():
     assert fake.features[-1][:3] == bytes([0x5D, 0xBC, 0x00])
     assert len(fake.writes) == 4
     assert fake.closed is True
+
+
+def test_asus_single_zone_probe_and_packet():
+    class _SingleZoneTransport(_FakeTransport):
+        def get_feature(self, report_id: int, length: int = 64) -> bytes | None:
+            resp = bytearray(length)
+            resp[:4] = bytes((report_id, 0x05, 0x20, 0x31))
+            resp[9] = 0x04  # SingleZone
+            return bytes(resp)
+
+    t = _SingleZoneTransport()
+    drv = AsusAuraDriver(opener=lambda: t)
+    assert drv.connect() is True
+    zones = np.array([[100, 0, 0], [100, 0, 0], [100, 0, 0], [100, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]], dtype=np.uint8)
+    assert drv.send_zones(zones) is True
+    assert t.features[-1][:7] == bytes([0x5D, 0xBC, 0x01, 0x01, 100, 0, 0])
+    assert build_asus_single_zone_packet(zones)[:7] == bytes([0x5D, 0xBC, 0x01, 0x01, 100, 0, 0])

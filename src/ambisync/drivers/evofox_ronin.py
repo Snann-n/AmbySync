@@ -8,7 +8,8 @@ from typing import Protocol
 
 import numpy as np
 
-from ambisync.hid_win32 import open_first_hid
+from ambisync.discovery import is_evision_v2_interface
+from ambisync.hid_win32 import open_matching_hid
 
 RONIN_VID = 0x320F
 RONIN_PID = 0x5055
@@ -162,7 +163,7 @@ class EvoFoxRoninDriver:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._opener = opener or (
-            lambda: open_first_hid(RONIN_VID, RONIN_PID, RONIN_USAGE_PAGE, RONIN_USAGE)
+            lambda: open_matching_hid(is_evision_v2_interface, vid=RONIN_VID)
         )
         self._clock = clock or time.monotonic
         self._transport: _RoninTransport | None = None
