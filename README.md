@@ -21,7 +21,7 @@ Lightweight Windows screen-to-RGB ambilight synchronization for **built-in lapto
 
 1. Clone this repository:
    ```powershell
-   git clone https://github.com/<your-username>/AmbiSync.git
+   git clone https://github.com/Snann-n/AmbiSync.git
    cd AmbiSync
    ```
 2. Run the one-click installer (installs `uv` if needed, sets up Python 3.14, and creates the Desktop shortcut):
