@@ -83,6 +83,33 @@ def test_save_and_load_user_settings_round_trip(tmp_path: Path):
     assert load_user_settings(tmp_path / "missing.json") == PRESETS["Anime"]
 
 
+def test_load_user_settings_validates_numeric_and_boolean_fields(tmp_path: Path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"target_fps": 10000, "monitor_index": -4, "brightness": 99,
+                                "dark_floor": 999, "asus_enabled": "false", "black_bar_crop": False,
+                                "preset": "unknown"}), encoding="utf-8")
+    loaded = load_user_settings(path)
+    assert loaded.target_fps == 90
+    assert loaded.monitor_index == 0
+    assert loaded.brightness == 2.0
+    assert loaded.dark_floor == 255
+    assert loaded.asus_enabled is True
+    assert loaded.black_bar_crop is False
+    assert loaded.preset == "Anime"
+
+
+def test_app_profiles_settings_round_trip_and_validation(tmp_path: Path):
+    path = tmp_path / "profiles.json"
+    settings = SyncSettings(app_profiles_enabled=True, app_profiles={"vlc.exe": "Anime", "mpv.exe": "pause"})
+    save_user_settings(settings, path)
+    assert load_user_settings(path) == settings
+    path.write_text(json.dumps({"app_profiles_enabled": True, "app_profiles": {
+        "CODE.EXE": "Chill", "bad.exe": "unknown", "mpv.exe": "pause"
+    }}), encoding="utf-8")
+    loaded = load_user_settings(path)
+    assert loaded.app_profiles == {"code.exe": "Chill", "mpv.exe": "pause"}
+
+
 def test_autostart_registry_helpers_round_trip():
     import winreg
     from unittest.mock import patch

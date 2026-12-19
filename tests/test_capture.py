@@ -90,3 +90,38 @@ def test_screen_capturer_falls_back_to_gdi_when_dxgi_grab_throws():
         assert create_calls <= 2
         assert res is not None and res.shape == (54, 96, 3)
         cap.close()
+
+
+def test_screen_capturer_retries_dxgi_after_cooldown():
+    sample = "Device[0] Output[0]: Res:(1920, 1200) Rot:0 Primary:True\n"
+    class _Cam:
+        def __init__(self, fail):
+            self.fail = fail
+
+        def grab(self):
+            if self.fail:
+                raise RuntimeError("temporary DXGI failure")
+            return np.zeros((54, 96, 4), dtype=np.uint8)
+
+        def release(self):
+            pass
+    calls = 0
+    def create(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return _Cam(fail=calls <= 2)
+    now = [100.0]
+    with patch.object(capture.dxcam, "output_info", return_value=sample), patch.object(
+        capture.dxcam, "create", side_effect=create
+    ), patch.object(capture.time, "monotonic", side_effect=lambda: now[0]), patch.object(
+        capture, "_gdi_grab_rgb", return_value=np.zeros((54, 96, 3), dtype=np.uint8)
+    ):
+        cap = capture.ScreenCapturer()
+        cap.grab()
+        cap.grab()  # second consecutive failure disables DXGI temporarily
+        assert cap._dxgi_disabled
+        now[0] += 31
+        cap.grab()
+        assert calls >= 2
+        assert not cap._dxgi_disabled
+        cap.close()

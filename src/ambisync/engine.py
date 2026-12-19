@@ -6,18 +6,19 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 import numpy as np
 
 from ambisync.capture import ScreenCapturer
 from ambisync.color_engine import ColorPipeline
-from ambisync.config import GHelperState, SyncSettings, read_ghelper_state
+from ambisync.config import PRESETS, GHelperState, SyncSettings, read_ghelper_state
 from ambisync.discovery import DetectedDevice, DiscoverySnapshot, discover_hardware, launch_openrgb_server
 from ambisync.drivers.asus_aura import AsusAuraDriver
 from ambisync.drivers.evofox_ronin import EvoFoxRoninDriver, RoninHardwareProfile
 from ambisync.drivers.openrgb_driver import OpenRGBDriver
+from ambisync.win_events import get_foreground_process_name
 
 _log = logging.getLogger("ambisync.engine")
 
@@ -216,6 +217,10 @@ class AmbiSyncEngine:
     ) -> None:
         self._lock = threading.Lock()
         self._settings = settings
+        self._manual_settings = settings
+        self._app_profile_target: str | None = None
+        self._app_profile_paused = False
+        self._last_app_check = 0.0
         self._ghelper = ghelper_state or read_ghelper_state()
         self._capturer_factory = capturer_factory or (lambda idx: ScreenCapturer(monitor_index=idx))
         self._asus = asus_driver if asus_driver is not None else AsusAuraDriver()
@@ -270,6 +275,7 @@ class AmbiSyncEngine:
         self._discovery = DiscoverySnapshot(
             devices=(), openrgb_installed=False, openrgb_running=False, needs_openrgb_setup=False, summary=""
         )
+        self._openrgb_auto_launch_attempted = False
 
     def _should_skip_openrgb(self, name: str) -> bool:
         low = name.lower()
@@ -337,10 +343,14 @@ class AmbiSyncEngine:
         if not self._auto_paused_by_lock:
             return
         self._auto_paused_by_lock = False
+        if self._app_profile_target == "pause":
+            return
         self.resume()
 
     def update_settings(self, settings: SyncSettings) -> None:
         with self._lock:
+            if self._app_profile_target is None:
+                self._manual_settings = settings
             if settings.monitor_index != self._settings.monitor_index:
                 self._pending_monitor = settings.monitor_index
                 self._pending_reset = True
@@ -348,6 +358,49 @@ class AmbiSyncEngine:
         self._asus_slot.set_enabled(settings.asus_enabled)
         self._ronin_slot.set_enabled(settings.ronin_enabled)
         self._openrgb_slot.set_enabled(settings.openrgb_enabled)
+
+    def _check_app_profile(self) -> None:
+        now = time.monotonic()
+        if now - self._last_app_check < 0.5:
+            return
+        self._last_app_check = now
+        with self._lock:
+            settings = self._settings
+            manual = self._manual_settings
+        target = None
+        if settings.app_profiles_enabled:
+            try:
+                exe = get_foreground_process_name()
+            except Exception:
+                exe = None
+            target = settings.app_profiles.get((exe or "").lower())
+        if target == self._app_profile_target:
+            return
+        was_profile_pause = self._app_profile_paused
+        self._app_profile_target = target
+        self._app_profile_paused = False
+        if was_profile_pause and not self._app_profile_paused:
+            self.resume()
+        if target == "pause":
+            if not self.is_paused:
+                self._app_profile_paused = True
+                self.pause()
+            return
+        if target in PRESETS:
+            base = PRESETS[target]
+            applied = replace(base, monitor_index=settings.monitor_index, asus_enabled=settings.asus_enabled,
+                              ronin_enabled=settings.ronin_enabled, openrgb_enabled=settings.openrgb_enabled,
+                              asus_brightness=settings.asus_brightness, ronin_brightness=settings.ronin_brightness,
+                              openrgb_brightness=settings.openrgb_brightness, pause_on_lock=settings.pause_on_lock,
+                              app_profiles_enabled=settings.app_profiles_enabled, app_profiles=settings.app_profiles)
+        else:
+            applied = manual
+        with self._lock:
+            self._settings = applied
+        self._pipeline.reset()
+        self._asus_slot.set_enabled(applied.asus_enabled)
+        self._ronin_slot.set_enabled(applied.ronin_enabled)
+        self._openrgb_slot.set_enabled(applied.openrgb_enabled)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -441,7 +494,9 @@ class AmbiSyncEngine:
         """Scan connected USB HID devices and OpenRGB server availability."""
         orgb_names = tuple(getattr(self._openrgb, "device_names", ()) or ())
         snap = self._discovery_fn(orgb_names)
-        if snap.openrgb_installed and not snap.openrgb_running and any(d.needs_driver for d in snap.devices):
+        if (snap.openrgb_installed and not snap.openrgb_running and any(d.needs_driver for d in snap.devices)
+                and not self._openrgb_auto_launch_attempted):
+            self._openrgb_auto_launch_attempted = True
             if launch_openrgb_server(wait_s=2.0):
                 snap = self._discovery_fn(orgb_names)
         with self._lock:
@@ -449,6 +504,13 @@ class AmbiSyncEngine:
         return snap
 
     def _discovery_loop(self) -> None:
+        # Let the native HID slots claim ASUS/Ronin devices before OpenRGB is considered.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            if ((not self._settings.asus_enabled or self._asus.is_connected)
+                    and (not self._settings.ronin_enabled or self._ronin.is_connected)):
+                break
+            self._stop_event.wait(timeout=0.1)
         while not self._stop_event.is_set():
             try:
                 self.refresh_discovery()
@@ -496,6 +558,7 @@ class AmbiSyncEngine:
         try:
             while not self._stop_event.is_set():
                 loop_start = time.perf_counter()
+                self._check_app_profile()
                 self._apply_pending_capture_ops()
                 with self._lock:
                     settings = self._settings

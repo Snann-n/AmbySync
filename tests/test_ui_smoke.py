@@ -134,3 +134,13 @@ def test_key_test_tracker_detects_chatter_and_nkro_peak():
     st_chat = tracker.on_press("d", now=2.110)
     assert st_chat.chatter_count == 1
     assert "d" in st_chat.chatter_keys
+
+
+def test_key_test_tracker_uses_physical_key_identity_across_shifted_keysym():
+    tracker = KeyTestTracker()
+    tracker.on_press("!", now=1.0, identity="key:49")
+    released = tracker.on_release("1", now=1.05, identity="key:49")
+    assert released.active_count == 0
+    tracker.on_press("A", now=2.0, identity="key:30")
+    repeated = tracker.on_press("a", now=2.01, identity="key:30")
+    assert repeated.active_count == 1

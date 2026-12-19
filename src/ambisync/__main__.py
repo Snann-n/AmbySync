@@ -41,6 +41,25 @@ def _acquire_single_instance_mutex() -> int | None:
     return handle
 
 
+def _focus_existing_window() -> None:
+    """Restore and foreground the existing AmbiSync window on duplicate launch."""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        hwnd = user32.FindWindowW(None, "AmbiSync — Anime & Cinema RGB")
+        if not hwnd:
+            return
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        logging.getLogger("ambisync").debug("Could not focus existing window", exc_info=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ambisync", description="AmbiSync Anime & Cinema Keyboard Ambilight")
     parser.add_argument("--minimized", action="store_true", help="Launch directly into the Windows system tray")
@@ -50,6 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     mutex = _acquire_single_instance_mutex()
     if mutex is None:
         logging.getLogger("ambisync").info("Another AmbiSync instance is already running; exiting duplicate.")
+        _focus_existing_window()
         return 0
 
     try:

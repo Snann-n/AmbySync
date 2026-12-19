@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import winreg
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 POLLING_GHELPER_MODES = frozenset({20, 21, 22, 23, 25, 26, 27})
@@ -36,6 +37,8 @@ class SyncSettings:
     ronin_brightness: float = 1.0
     openrgb_brightness: float = 1.0
     pause_on_lock: bool = True
+    app_profiles_enabled: bool = False
+    app_profiles: dict[str, str] = field(default_factory=dict)
 
 
 PRESETS: dict[str, SyncSettings] = {
@@ -189,11 +192,35 @@ def load_user_settings(path: Path | None = None) -> SyncSettings:
     except (OSError, json.JSONDecodeError):
         return PRESETS["Anime"]
 
-    valid_keys = {f.name for f in fields(SyncSettings)}
     base = asdict(PRESETS["Anime"])
-    for k, v in raw.items():
-        if k in valid_keys:
-            base[k] = v
+    bool_fields = {"black_bar_crop", "asus_enabled", "ronin_enabled", "openrgb_enabled", "pause_on_lock", "app_profiles_enabled"}
+    float_limits = {
+        "vibrancy": (0.0, 3.0), "gamma": (0.1, 3.0), "brightness": (0.0, 2.0),
+        "smoothness": (0.0, 0.99), "scene_cut_alpha": (0.0, 1.0),
+        "asus_brightness": (0.0, 2.0), "ronin_brightness": (0.0, 2.0),
+        "openrgb_brightness": (0.0, 2.0),
+    }
+    for name in bool_fields:
+        value = raw.get(name)
+        if isinstance(value, bool):
+            base[name] = value
+    for name, (low, high) in float_limits.items():
+        value = raw.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            base[name] = max(low, min(high, float(value)))
+    for name, low, high in (("dark_floor", 0, 255), ("target_fps", 5, 90), ("monitor_index", 0, 64)):
+        value = raw.get(name)
+        if isinstance(value, int) and not isinstance(value, bool):
+            base[name] = max(low, min(high, value))
+    if isinstance(raw.get("preset"), str) and (raw["preset"] in PRESETS or raw["preset"] == "Custom"):
+        base["preset"] = raw["preset"]
+    profiles = raw.get("app_profiles")
+    if isinstance(profiles, dict):
+        base["app_profiles"] = {
+            str(exe).strip().lower(): (str(preset) if preset == "pause" or preset in PRESETS else "")
+            for exe, preset in profiles.items()
+            if str(exe).strip() and (preset == "pause" or preset in PRESETS)
+        }
     return SyncSettings(**base)
 
 
@@ -201,4 +228,14 @@ def save_user_settings(settings: SyncSettings, path: Path | None = None) -> None
     """Persist AmbiSync settings atomically to disk."""
     target = path or default_settings_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as stream:
+            temp_name = stream.name
+            stream.write(json.dumps(asdict(settings), indent=2))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, target)
+    finally:
+        if temp_name and os.path.exists(temp_name):
+            os.unlink(temp_name)

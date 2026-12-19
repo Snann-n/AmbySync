@@ -215,11 +215,13 @@ class ScreenCapturer:
     """DXGI Desktop Duplication capturer with bounded failure failover to GDI StretchBlt."""
 
     def __init__(self, monitor_index: int = 0) -> None:
+        self.DXGI_COOLDOWN_S = 30.0
         self.monitor_index = monitor_index
         self._cam = None
         self._dxgi_failures = 0
         self._dxgi_disabled = False
         self._last_dxgi_attempt = 0.0
+        self._dxgi_retry_after = 0.0
         self._gdi = _GdiBufferCache()
         self.backend_name = "init"
         self.reinit()
@@ -228,9 +230,10 @@ class ScreenCapturer:
         """Initialize DXGI camera if not disabled, otherwise stay cleanly on GDI StretchBlt."""
         self.close()
         self._last_dxgi_attempt = time.monotonic()
-        if self._dxgi_disabled:
+        if self._dxgi_disabled and time.monotonic() < self._dxgi_retry_after:
             self.backend_name = "GDI"
             return
+        self._dxgi_disabled = False
         targets = list_monitor_targets()
         idx = min(max(0, self.monitor_index), len(targets) - 1)
         _, dev_idx, out_idx = targets[idx]
@@ -259,6 +262,7 @@ class ScreenCapturer:
                 _log.warning("DXGI grab failed #%d (%r)", self._dxgi_failures, exc)
                 if self._dxgi_failures >= 2:
                     self._dxgi_disabled = True
+                    self._dxgi_retry_after = time.monotonic() + self.DXGI_COOLDOWN_S
                     self.close()
                     self.backend_name = "GDI"
                     _log.info("Switched capture backend to GDI StretchBlt after repeated DXGI errors")
@@ -266,7 +270,9 @@ class ScreenCapturer:
                 self.reinit()
                 return None
 
-        if not self._dxgi_disabled and (time.monotonic() - self._last_dxgi_attempt) > 10.0:
+        if (not self._dxgi_disabled and (time.monotonic() - self._last_dxgi_attempt) > 10.0) or (
+            self._dxgi_disabled and time.monotonic() >= self._dxgi_retry_after
+        ):
             self.reinit()
             if self._cam is not None:
                 return self.grab()

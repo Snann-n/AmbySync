@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import threading
 from collections.abc import Callable
 from ctypes import wintypes
@@ -26,6 +27,10 @@ WM_HOTKEY = 0x0312
 PBT_APMSUSPEND = 0x0004
 PBT_APMRESUMESUSPEND = 0x0007
 PBT_APMRESUMEAUTOMATIC = 0x0012
+PBT_POWERSETTINGCHANGE = 0x8013
+DEVICE_NOTIFY_WINDOW_HANDLE = 0
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+GUID_CONSOLE_DISPLAY_STATE = "6FE69556-704A-47A0-8F24-C28D936FDA47"
 
 WTS_SESSION_LOCK = 0x7
 WTS_SESSION_UNLOCK = 0x8
@@ -93,6 +98,51 @@ _wtsapi32.WTSRegisterSessionNotification.argtypes = [wintypes.HWND, wintypes.DWO
 _wtsapi32.WTSRegisterSessionNotification.restype = wintypes.BOOL
 _wtsapi32.WTSUnRegisterSessionNotification.argtypes = [wintypes.HWND]
 _wtsapi32.WTSUnRegisterSessionNotification.restype = wintypes.BOOL
+_user32.RegisterPowerSettingNotification.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+_user32.RegisterPowerSettingNotification.restype = wintypes.HANDLE
+_user32.UnregisterPowerSettingNotification.argtypes = [wintypes.HANDLE]
+_user32.UnregisterPowerSettingNotification.restype = wintypes.BOOL
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+
+_DISPLAY_GUID = _GUID(0x6FE69556, 0x704A, 0x47A0, (ctypes.c_ubyte * 8)(0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47))
+
+
+class _POWERBROADCAST_SETTING(ctypes.Structure):
+    _fields_ = [("PowerSetting", _GUID), ("DataLength", wintypes.DWORD), ("Data", ctypes.c_ubyte * 1)]
+
+
+def get_foreground_process_name() -> str | None:
+    """Return the lowercase executable name of the foreground window, if available."""
+    hwnd = _user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD()
+    if not _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or not pid.value:
+        return None
+    process = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not process:
+        return None
+    try:
+        length = wintypes.DWORD(32768)
+        path = ctypes.create_unicode_buffer(length.value)
+        if not _kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(length)):
+            return None
+        return os.path.basename(path.value).lower()
+    finally:
+        _kernel32.CloseHandle(process)
 
 
 class WinEventMonitor:
@@ -118,6 +168,7 @@ class WinEventMonitor:
         self._hotkey_registered = False
         self._hotkey_label = ""
         self._wts_registered = False
+        self._power_notification = None
 
     @property
     def hotkey_active(self) -> bool:
@@ -147,6 +198,14 @@ class WinEventMonitor:
                 self._safe_call(self._on_lock)
             elif wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
                 self._safe_call(self._on_unlock)
+            elif wparam == PBT_POWERSETTINGCHANGE:
+                try:
+                    setting = ctypes.cast(lparam, ctypes.POINTER(_POWERBROADCAST_SETTING)).contents
+                    if bytes(setting.PowerSetting) == bytes(_DISPLAY_GUID):
+                        state = ctypes.cast(ctypes.addressof(setting) + _POWERBROADCAST_SETTING.Data.offset, ctypes.POINTER(wintypes.DWORD)).contents.value
+                        self._safe_call(self._on_lock if state == 0 else self._on_unlock)
+                except (ValueError, OSError):
+                    pass
             return 1
         if msg == WM_HOTKEY and wparam == self.HOTKEY_ID:
             self._safe_call(self._on_hotkey)
@@ -201,6 +260,7 @@ class WinEventMonitor:
         self._hwnd = hwnd or None
         if hwnd:
             self._wts_registered = bool(_wtsapi32.WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION))
+            self._power_notification = _user32.RegisterPowerSettingNotification(hwnd, ctypes.byref(_DISPLAY_GUID), DEVICE_NOTIFY_WINDOW_HANDLE)
             for label, mod, vk in self._hotkeys:
                 if _user32.RegisterHotKey(hwnd, self.HOTKEY_ID, mod, vk):
                     self._hotkey_registered = True
@@ -220,6 +280,8 @@ class WinEventMonitor:
                 _user32.UnregisterHotKey(hwnd, self.HOTKEY_ID)
             if self._wts_registered:
                 _wtsapi32.WTSUnRegisterSessionNotification(hwnd)
+            if self._power_notification:
+                _user32.UnregisterPowerSettingNotification(self._power_notification)
             self._hwnd = None
             self._hotkey_registered = False
             self._wts_registered = False

@@ -108,6 +108,31 @@ def test_engine_dispatches_latest_frames_and_recovers_from_capture_error():
     assert ronin.restore_count == 1
 
 
+def test_per_app_profiles_switch_pause_and_restore_manual_preset(monkeypatch):
+    from ambisync import engine as engine_module
+
+    settings = replace(PRESETS["Anime"], app_profiles_enabled=True,
+                       app_profiles={"vlc.exe": "Chill", "mpv.exe": "pause"})
+    engine = AmbiSyncEngine(settings=settings, asus_driver=_FakeAsus(), ronin_driver=_FakeRonin())
+    foreground = ["vlc.exe"]
+    monkeypatch.setattr(engine_module, "get_foreground_process_name", lambda: foreground[0])
+    paused = [False]
+    engine.pause = lambda: paused.__setitem__(0, True)
+    engine.resume = lambda: paused.__setitem__(0, False)
+
+    engine._check_app_profile()
+    assert engine._settings.preset == "Chill"
+    foreground[0] = "mpv.exe"
+    engine._last_app_check = 0
+    engine._check_app_profile()
+    assert paused[0] is True
+    foreground[0] = "explorer.exe"
+    engine._last_app_check = 0
+    engine._check_app_profile()
+    assert paused[0] is False
+    assert engine._settings.preset == "Anime"
+
+
 def test_engine_pause_and_resume_restores_and_reconnects():
     frame_cyan = np.full((36, 64, 3), [10, 200, 240], dtype=np.uint8)
     cap = _FakeCapturer([frame_cyan])
@@ -268,6 +293,23 @@ def test_engine_openrgb_universal_slot_and_discovery_banner():
     assert len(orgb.frames) >= 1
     engine.stop()
     assert orgb.restore_count == 1
+
+
+def test_engine_does_not_relaunch_openrgb_after_first_session_attempt():
+    from unittest.mock import patch
+
+    from ambisync.discovery import DetectedDevice, DiscoverySnapshot
+
+    snap = DiscoverySnapshot(
+        devices=(DetectedDevice("external_keyboard", "External", 1, 2, "Needs OpenRGB", True),),
+        openrgb_installed=True, openrgb_running=False, needs_openrgb_setup=False, summary="External",
+    )
+    engine = AmbiSyncEngine(settings=PRESETS["Anime"], asus_driver=_FakeAsus(), ronin_driver=_FakeRonin(),
+                            discovery_fn=lambda _names: snap)
+    with patch("ambisync.engine.launch_openrgb_server", return_value=False) as launch:
+        engine.refresh_discovery()
+        engine.refresh_discovery()
+    launch.assert_called_once_with(wait_s=2.0)
 
 
 def test_engine_system_lock_unlock_respects_manual_pause():

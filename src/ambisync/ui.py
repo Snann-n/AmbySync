@@ -107,9 +107,9 @@ class KeyTestTracker:
         self._last_event = "Cleared — type keys to test."
         return self.snapshot()
 
-    def on_press(self, key_name: str, now: float | None = None) -> KeyTestState:
+    def on_press(self, key_name: str, now: float | None = None, identity: str | None = None) -> KeyTestState:
         ts = time.perf_counter() if now is None else now
-        k = key_name or "?"
+        k = identity or key_name or "?"
         if k in self._pressed_at:
             return self.snapshot()  # Ignore OS key auto-repeat while physically held
         prev_rel = self._released_at.get(k)
@@ -126,9 +126,9 @@ class KeyTestTracker:
         self._last_event = f"DOWN '{k}'{chatter_note}"
         return self.snapshot()
 
-    def on_release(self, key_name: str, now: float | None = None) -> KeyTestState:
+    def on_release(self, key_name: str, now: float | None = None, identity: str | None = None) -> KeyTestState:
         ts = time.perf_counter() if now is None else now
-        k = key_name or "?"
+        k = identity or key_name or "?"
         down_ts = self._pressed_at.pop(k, None)
         self._released_at[k] = ts
         if down_ts is not None:
@@ -309,7 +309,7 @@ class AmbiSyncApp:
         ).pack(anchor="w", padx=12, pady=(6, 3))
         self.preset_seg = ctk.CTkSegmentedButton(
             pre_card,
-            values=list(PRESETS.keys()),
+            values=[*PRESETS.keys(), "Custom"],
             command=self._on_preset_selected,
             selected_color="#0891b2",
             selected_hover_color="#0e7490",
@@ -336,6 +336,7 @@ class AmbiSyncApp:
         right_trim = ctk.CTkFrame(trims, fg_color="transparent")
         right_trim.grid(row=0, column=1, sticky="ew", padx=(8, 0))
         self.ronin_trim_val, self.ronin_trim_sl = self._add_slider(right_trim, "Ronin Trim", 0.2, 1.0, self._on_slider_change, steps=16)
+        self.orgb_trim_val, self.orgb_trim_sl = self._add_slider(sl_card, "OpenRGB Trim", 0.2, 1.0, self._on_slider_change, steps=16)
 
         opts = ctk.CTkFrame(sl_card, fg_color="transparent")
         opts.pack(fill="x", padx=12, pady=(4, 4))
@@ -384,6 +385,13 @@ class AmbiSyncApp:
             progress_color="#0891b2",
         )
         self.pause_lock_sw.pack(side="right")
+
+        self.app_profiles_var = ctk.BooleanVar(value=self.settings.app_profiles_enabled)
+        self.app_profiles_sw = ctk.CTkSwitch(
+            opts2, text="Per-App Auto-Profiles", variable=self.app_profiles_var,
+            command=self._on_slider_change, progress_color="#0891b2",
+        )
+        self.app_profiles_sw.pack(side="right", padx=(0, 12))
 
         # Footer controls
         ftr = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -462,6 +470,7 @@ class AmbiSyncApp:
         self.floor_val.configure(text=f"{self.settings.dark_floor}")
         self.asus_trim_val.configure(text=f"{int(self.settings.asus_brightness * 100)}%")
         self.ronin_trim_val.configure(text=f"{int(self.settings.ronin_brightness * 100)}%")
+        self.orgb_trim_val.configure(text=f"{int(self.settings.openrgb_brightness * 100)}%")
 
     def _sync_widgets_from_settings(self) -> None:
         self._sliders_updating = True
@@ -472,11 +481,13 @@ class AmbiSyncApp:
             self.floor_sl.set(self.settings.dark_floor)
             self.asus_trim_sl.set(self.settings.asus_brightness)
             self.ronin_trim_sl.set(self.settings.ronin_brightness)
+            self.orgb_trim_sl.set(self.settings.openrgb_brightness)
             self.asus_en_var.set(self.settings.asus_enabled)
             self.ronin_en_var.set(self.settings.ronin_enabled)
             self.orgb_en_var.set(self.settings.openrgb_enabled)
             self.crop_var.set(self.settings.black_bar_crop)
             self.pause_lock_var.set(self.settings.pause_on_lock)
+            self.app_profiles_var.set(self.settings.app_profiles_enabled)
             self._update_slider_labels()
         finally:
             self._sliders_updating = False
@@ -495,6 +506,8 @@ class AmbiSyncApp:
             ronin_brightness=self.settings.ronin_brightness,
             openrgb_brightness=self.settings.openrgb_brightness,
             pause_on_lock=self.settings.pause_on_lock,
+            app_profiles_enabled=self.settings.app_profiles_enabled,
+            app_profiles=self.settings.app_profiles,
         )
         self._sync_widgets_from_settings()
         self.engine.update_settings(self.settings)
@@ -505,21 +518,27 @@ class AmbiSyncApp:
     def _on_slider_change(self) -> None:
         if self._sliders_updating:
             return
-        self.settings = replace(
-            self.settings,
+        values = dict(
             brightness=round(float(self.brightness_sl.get()), 2),
             vibrancy=round(float(self.vibrancy_sl.get()), 2),
             smoothness=round(float(self.smooth_sl.get()), 2),
             dark_floor=int(round(float(self.floor_sl.get()))),
             asus_brightness=round(float(self.asus_trim_sl.get()), 2),
             ronin_brightness=round(float(self.ronin_trim_sl.get()), 2),
+            openrgb_brightness=round(float(self.orgb_trim_sl.get()), 2),
             asus_enabled=bool(self.asus_en_var.get()),
             ronin_enabled=bool(self.ronin_en_var.get()),
             openrgb_enabled=bool(self.orgb_en_var.get()),
             black_bar_crop=bool(self.crop_var.get()),
             pause_on_lock=bool(self.pause_lock_var.get()),
+            app_profiles_enabled=bool(self.app_profiles_var.get()),
         )
+        preset_base = PRESETS.get(self.settings.preset)
+        if preset_base is not None and any(values[field] != getattr(preset_base, field) for field in ("brightness", "vibrancy", "smoothness", "dark_floor", "asus_brightness", "ronin_brightness", "openrgb_brightness")):
+            values["preset"] = "Custom"
+        self.settings = replace(self.settings, **values)
         self._update_slider_labels()
+        self.preset_seg.set(self.settings.preset)
         self.engine.update_settings(self.settings)
         save_user_settings(self.settings)
 
@@ -934,10 +953,12 @@ class AmbiSyncApp:
                 test_box.delete("1.0", "end")
 
         def _on_kp(ev) -> None:
-            _update_key_ui(self._key_tracker.on_press(ev.keysym))
+            key_id = f"key:{getattr(ev, 'scancode', 0) or ev.keycode}"
+            _update_key_ui(self._key_tracker.on_press(ev.keysym, identity=key_id))
 
         def _on_kr(ev) -> None:
-            _update_key_ui(self._key_tracker.on_release(ev.keysym))
+            key_id = f"key:{getattr(ev, 'scancode', 0) or ev.keycode}"
+            _update_key_ui(self._key_tracker.on_release(ev.keysym, identity=key_id))
 
         def _reset_tester() -> None:
             cleared_placeholder[0] = True
